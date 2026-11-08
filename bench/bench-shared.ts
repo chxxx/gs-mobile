@@ -1941,7 +1941,7 @@ export const FALLBACK_SCENES: SceneMeta[] = [
 ];
 
 /** 站点清单：默认场景（`bench-scenes.json`）与第7章对比方法场景（`baseline-scenes.json`）合并。 */
-export const MANIFEST_URLS = ["./bench-scenes.json", "./baseline-scenes.json"];
+export const MANIFEST_URLS = ["./bench/data/bench-scenes.json", "./bench/data/baseline-scenes.json"];
 
 /** 读取并合并清单；任一清单不可达时跳过，全部不可达时退回内置 FALLBACK_SCENES。 */
 export async function loadManifest(): Promise<SceneMeta[]> {

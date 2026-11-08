@@ -11,8 +11,8 @@ import {
     clearProbeResolutionsFromUrl,
     formatClearProbeTags,
     runClearProbe,
-} from "./src/renderers/webgl/utils/OffscreenBenchTarget";
-import type { GlClearProbeApi } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
+} from "../src/renderers/webgl/utils/OffscreenBenchTarget";
+import type { GlClearProbeApi } from "../src/renderers/webgl/utils/OffscreenBenchTarget";
 
 /** 极小假 GL：只记调用次数，足够验证探针的调用序列与归一化。 */
 function fakeGl(overrides: Partial<GlClearProbeApi> = {}): { gl: GlClearProbeApi; calls: Record<string, number> } {

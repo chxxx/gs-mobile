@@ -30,8 +30,8 @@ import {
     OffscreenGpuTimer,
     OffscreenRenderTarget,
     createOffscreenRenderTarget,
-} from "./src/renderers/webgl/utils/OffscreenBenchTarget";
-import type { GlFenceApi, GlFramebufferApi, GlTimerQueryApi } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
+} from "../src/renderers/webgl/utils/OffscreenBenchTarget";
+import type { GlFenceApi, GlFramebufferApi, GlTimerQueryApi } from "../src/renderers/webgl/utils/OffscreenBenchTarget";
 import {
     offscreenAsThroughputStats,
     offscreenFramesWithNoFence,

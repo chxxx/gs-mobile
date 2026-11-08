@@ -6,7 +6,7 @@
  * "自动测试父页面零 WebGL 上下文"这句话就能直接从代码结构上看出来，而不是靠运行时小心翼翼。
  */
 import { BenchCase } from "./bench-measure";
-import * as SPLAT from "./src/index";
+import * as SPLAT from "../src/index";
 import { deviceInfo, shortDeviceLabel, param, submitReport, CAM_FLUX } from "./bench-shared";
 import type { SceneMeta } from "./bench-shared";
 

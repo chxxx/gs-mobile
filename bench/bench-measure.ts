@@ -8,17 +8,17 @@
  *   - bench.ts（父调度页）在 mode=bench 下不得导入本文件 —— 该文件 import 了 src/index，
  *     会连带把渲染器/wasm 模块拉进父页面。父页面靠"不导入"来保证 bench 模式下零 WebGL 上下文。
  */
-import * as SPLAT from "./src/index";
+import * as SPLAT from "../src/index";
 // [DIAG-EXPERIMENT-1] 本文臂渲染器侧的逐帧分段计时（默认关闭；只在本文件的测帧窗口内成对开关）。
 //   与 Flux 臂 `render_shared/main.js` 的 drawTimings 对称：段定义见 RenderProgram.ts 顶部注释。
 import {
     clearDiagFrameTimings,
     diagFrameTimings,
     setDiagFrameTimingEnabled,
-} from "./src/renderers/webgl/programs/RenderProgram";
+} from "../src/renderers/webgl/programs/RenderProgram";
 // 排序耗时来自渲染器内部的 perf 采样（`sort.worker.ms` / `sort.latency.ms`）：只在排序滞后探针里
 // 临时打开（`perf.enableWindowDebug()`），跑完立即关掉，不影响其它任何测量。
-import { perf } from "./src/utils/PerfDebug";
+import { perf } from "../src/utils/PerfDebug";
 import {
     CAM_FLUX,
     POSE_ALIGNED,
@@ -81,8 +81,8 @@ import {
 } from "./bench-offscreen";
 import type { OffscreenGateSample, OffscreenProtocolResult } from "./bench-offscreen";
 // 离屏渲染目标与非阻塞 GPU 进度门（本仓库 src/ 内的基准专用工具；未启用时零开销）
-import { NonBlockingFrameGate, OffscreenGpuTimer } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
-import type { GlTimerQueryApi } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
+import { NonBlockingFrameGate, OffscreenGpuTimer } from "../src/renderers/webgl/utils/OffscreenBenchTarget";
+import type { GlTimerQueryApi } from "../src/renderers/webgl/utils/OffscreenBenchTarget";
 // [CLR/BAND 2026-09-28] pure-clear 探针（零 splat，独立测出"FBO 面积项"）+ 带标签工具
 import {
     bandTag,
@@ -91,7 +91,7 @@ import {
     clearProbeResolutionsFromUrl,
     formatClearProbeTags,
     runClearProbeOnDevice,
-} from "./src/renderers/webgl/utils/OffscreenBenchTarget";
+} from "../src/renderers/webgl/utils/OffscreenBenchTarget";
 
 /** 动态相机（`?spin=`）在本轮的实际配置：基准位姿 + 旋转参数 + 轨迹对账结果。 */
 interface SpinState {
@@ -1522,7 +1522,7 @@ export class BenchCase {
      */
     async loadFluxCamera(): Promise<void> {
         try {
-            const res = await fetch("./bench-flux-camera.json");
+            const res = await fetch("./bench/data/bench-flux-camera.json");
             if (!res.ok) return;
             this._fluxCamera = (await res.json()) as FluxCameraAsset;
         } catch {
@@ -1564,7 +1564,7 @@ export class BenchCase {
     /** 读取第7章对齐机位资产（`?pose_src=aligned` 时由子页面在测帧前调用）。 */
     async loadAlignedPoses(): Promise<void> {
         try {
-            const res = await fetch("./bench-aligned-poses.json");
+            const res = await fetch("./bench/data/bench-aligned-poses.json");
             if (!res.ok) {
                 this._alignedAssetStatus = `http-${res.status}`;
                 return;
