@@ -6,6 +6,19 @@ const progressDialog = document.getElementById("progress-dialog") as HTMLDialogE
 const progressIndicator = document.getElementById("progress-indicator") as HTMLProgressElement;
 const progressContainer = document.getElementById("progress-container") as HTMLDivElement;
 const fpsCounter = document.getElementById("fps-counter") as HTMLDivElement;
+// [HUD 2026-12-03] 四指标面板。数值全部实时计算，无硬编码：
+//   · Model ← PLYLoader 发布的 `window.__LAST_LOAD_STATS__.sizeBytes`（真实读入字节数）
+//   · Prep  ← 同上的 `downloadMs` / `decodeMs`（读取 → 缓冲 → Splat 数据就绪）
+//   · VRAM  ← 本仓库 WebGL2 纹理布局 × 实际点数（见 estimateVramBytes）
+//   · FPS   ← 30 帧滑动窗口平均（见 updateHUD）
+const hudPanel = document.getElementById("hud-panel") as HTMLDivElement;
+const hudModelSize = document.getElementById("hud-model-size") as HTMLDivElement;
+const hudPrepTime = document.getElementById("hud-prep-time") as HTMLDivElement;
+const hudVram = document.getElementById("hud-vram") as HTMLDivElement;
+const hudFpsDetail = document.getElementById("hud-fps-detail") as HTMLDivElement;
+// [HUD 2026-12-03] 面板上的低秩开关按钮（点击逻辑见 setupLrToggle）
+const hudLrToggle = document.getElementById("hud-lr-toggle") as HTMLButtonElement;
+const hudLrHint = document.getElementById("hud-lr-hint") as HTMLSpanElement;
 const fileInput = document.getElementById("file-input") as HTMLInputElement;
 const dropZone = document.getElementById("drop-zone") as HTMLDivElement;
 // [2026-10-13] "默认部署臂"的 URL 注入**已移到 index.html 的 <head> 内联脚本**：加载器/渲染器都在初始化时
@@ -33,6 +46,26 @@ let lastSummaryAt = 0;
 let windowFrames = 0;
 let cameraMovingFrames = 0;
 let prevViewProj: Float32Array | null = null;
+
+// ---- [HUD 2026-12-03] 面板状态（全部由 updateModelInfo / updateHUD 实时写入）----
+/** 本轮实际读入的 PLY/QPLY 字节数（来自 `window.__LAST_LOAD_STATS__.sizeBytes`）。 */
+let modelSizeBytes = 0;
+/** 本轮"开始读取 → 数据可渲染"的真实耗时（读取 + 解码）。 */
+let prepTimeMs = 0;
+/** 当前布局下的显存估算（MB），以及同一份点数的全 SH 对照值。 */
+let vramMB = 0;
+let vramFullMB = 0;
+/** 当前是否走低秩（rank 纹理）路径 ⇒ 决定 VRAM 行显示"vs 全 SH"对照还是"(full SH)"。 */
+let vramLowRank = false;
+/** 最近 FPS_WINDOW_SIZE 帧的帧间隔（ms）⇒ 平滑后的 FPS，避免瞬时抖动。 */
+const fpsWindow: number[] = [];
+const FPS_WINDOW_SIZE = 30;
+/**
+ * HUD 自己用的上一帧时间戳。
+ * 【注意】`lastFrameAt` 已被 perf 采样（`perf.sample("frame.interval.ms", …)`）占用，
+ * 这里必须另起变量，否则两处互相覆盖、两边数据都会失真。
+ */
+let hudLastFrameAt = 0;
 
 interface ResolutionScanState {
     scales: number[];
@@ -67,14 +100,141 @@ if (perf.enabled) {
     );
 }
 
-function updateFps() {
-    const now = performance.now();
+/**
+ * [HUD 2026-12-03] 逐帧调用。原来只有一个"每秒清零"的 FPS 计数器，现在额外维护 30 帧滑动窗口。
+ *
+ * @param nowMs rAF 时间戳（与 `frame()` 里 perf 采样同一时基）。
+ */
+function updateHUD(nowMs: number) {
+    const now = nowMs || performance.now();
     frameCount++;
+
+    // 1) 记录本帧间隔（首帧没有"上一帧"，跳过）
+    if (hudLastFrameAt > 0) {
+        const frameMs = now - hudLastFrameAt;
+        if (frameMs > 0) {
+            fpsWindow.push(frameMs);
+            if (fpsWindow.length > FPS_WINDOW_SIZE) fpsWindow.shift();
+        }
+    }
+    hudLastFrameAt = now;
+
+    // 2) 每秒刷新一次 DOM（沿用原计数器的节奏，避免逐帧写 DOM 影响被测帧率）
     if (now - lastTime >= 1000) {
         fpsCounter.textContent = `FPS: ${frameCount}`;
         frameCount = 0;
         lastTime = now;
+
+        if (fpsWindow.length > 0) {
+            const avgFrameMs = fpsWindow.reduce((a, b) => a + b, 0) / fpsWindow.length;
+            hudFpsDetail.textContent =
+                `FPS: ${(1000 / avgFrameMs).toFixed(1)} ` +
+                `(avg ${fpsWindow.length}f, ${avgFrameMs.toFixed(1)} ms/frame)`;
+        }
     }
+}
+
+/**
+ * [HUD 2026-12-03] 逐点 GPU 显存（按**本仓库真实纹理布局**算，不用经验常数）：
+ *
+ *   · splat 属性纹理 —— `RenderData` 的 `2048 × ⌈2N/2048⌉` RGBA32UI
+ *                        ⇒ 每点 2 texel × 16 B = **32 B**
+ *   · 逐点下标 ×2    —— `transformIndices` / `colorTransformIndices`（`1024 × ⌈N/1024⌉` R32UI）
+ *                        ⇒ 每点 2 × 4 B = **8 B**
+ *   · 全 SH 颜色     —— 3 张 `sh.width × sh.height` RGBA32UI（每点每通道 2 texel）
+ *                        ⇒ 每点 3 × 32 B = **96 B**
+ *                        （`?shfmt=f16` 上传的是 `2w × h` RGBA16F，每点字节数不变）
+ *   · 低秩 rank      —— 1 张 `lowRank.width × lowRank.height` RGBA32UI
+ *                        ⇒ 每点 2 texel × 16 B = **32 B**（rank + f_dc 共 6 个 uint 有值、2 个补 0）
+ *
+ * ⇒ 低秩 **72 B/点**，全 SH **136 B/点**（差值就是低秩省下的那部分）。
+ * 只统计"模型侧"纹理；`shcache=frag` 的颜色缓存、`prep=1` 的 T0/T1 属于**视图期**缓存，不计入。
+ */
+function estimateVramBytes(): { totalBytes: number; fullBytes: number; lowRank: boolean } {
+    // 与 `RenderData` 构造函数同一口径：所有 Splat 的点数累加进同一张属性纹理；
+    // SH 只支持单对象（多对象时渲染器会回退到 base color，见 RenderData 的 warn）。
+    let vertexCount = 0;
+    let sh: SPLAT.SphericalHarmonicsData | null = null;
+    for (const obj of scene.objects) {
+        if (obj instanceof SPLAT.Splat && obj.data) {
+            vertexCount += obj.data.vertexCount;
+            if (!sh && obj.data.sphericalHarmonics) sh = obj.data.sphericalHarmonics;
+        }
+    }
+    if (vertexCount <= 0) return { totalBytes: 0, fullBytes: 0, lowRank: false };
+
+    // 属性纹理：与 `RenderData` 构造函数同一算式（width 固定 2048，每点 2 个 RGBA32UI texel）
+    const attributeBytes = 2048 * Math.ceil((2 * vertexCount) / 2048) * 16;
+    // 两张逐点下标表：width 固定 1024 的 R32UI
+    const indexBytes = 2 * 1024 * Math.ceil(vertexCount / 1024) * 4;
+
+    const lowRank = sh?.lowRank;
+    let colorBytes = 0;
+    if (lowRank) {
+        colorBytes = lowRank.width * lowRank.height * 16;
+    } else if (sh) {
+        colorBytes = 3 * sh.width * sh.height * 16;
+    }
+
+    // 对照项：同一份点数的"全 SH"占用（3 张 RGBA32UI，与 PLYLoader 的 shTextureHeight 同算式）
+    const fullColorBytes = 3 * 2048 * Math.ceil((2 * vertexCount) / 2048) * 16;
+
+    return {
+        totalBytes: attributeBytes + indexBytes + colorBytes,
+        fullBytes: attributeBytes + indexBytes + fullColorBytes,
+        lowRank: !!lowRank,
+    };
+}
+
+/**
+ * [HUD 2026-12-03] 渲染 VRAM 行（由 `updateModelInfo` 在加载完成后调用）。
+ */
+function renderVramLine() {
+    let text: string;
+    if (vramMB <= 0) {
+        text = "VRAM: -- MB";
+    } else if (vramLowRank && vramFullMB > 0) {
+        const saving = (1 - vramMB / vramFullMB) * 100;
+        text = `VRAM: ${vramMB.toFixed(1)} MB (-${saving.toFixed(1)}% vs ${vramFullMB.toFixed(1)} MB full SH)`;
+    } else {
+        text = `VRAM: ${vramMB.toFixed(1)} MB (full SH)`;
+    }
+    hudVram.textContent = text;
+}
+
+/**
+ * [HUD 2026-12-03] 加载完成后刷新面板（Model / Prep / VRAM）。
+ * 数据源只有两个：`window.__LAST_LOAD_STATS__`（PLYLoader 解码结束时写入）+ 场景里真实的点数。
+ */
+function updateModelInfo() {
+    const vertexCount = getSplatVertexCount();
+    const stats = (window as unknown as { __LAST_LOAD_STATS__?: SPLAT.LoadStats }).__LAST_LOAD_STATS__;
+
+    if (stats) {
+        modelSizeBytes = stats.sizeBytes;
+        prepTimeMs = stats.prepMs;
+        hudModelSize.textContent = `Model: ${(modelSizeBytes / 1e6).toFixed(2)} MB, ${vertexCount.toLocaleString()} splats`;
+        hudPrepTime.textContent =
+            `Prep: ${prepTimeMs.toFixed(0)} ms ` +
+            `(load ${stats.downloadMs.toFixed(0)} + decode ${stats.decodeMs.toFixed(0)})`;
+    } else {
+        hudModelSize.textContent = `Model: -- MB, ${vertexCount.toLocaleString()} splats`;
+        hudPrepTime.textContent = "Prep: -- ms";
+    }
+
+    const vram = estimateVramBytes();
+    vramMB = vram.totalBytes / 1e6;
+    vramFullMB = vram.fullBytes / 1e6;
+    vramLowRank = vram.lowRank;
+    renderVramLine();
+
+    hudPanel.classList.add("visible");
+    console.info(
+        `[HUD] size=${(modelSizeBytes / 1e6).toFixed(2)} MB, splats=${vertexCount}, ` +
+            `prep=${prepTimeMs.toFixed(0)} ms (load ${stats ? stats.downloadMs.toFixed(0) : "-"} + ` +
+            `decode ${stats ? stats.decodeMs.toFixed(0) : "-"}), ` +
+            `vram=${vramMB.toFixed(2)} MB (full SH ${vramFullMB.toFixed(2)} MB, lowRank=${vram.lowRank})`,
+    );
 }
 
 const fmtMs = (v: number | undefined) => (v === undefined || !Number.isFinite(v) ? "-" : v.toFixed(2));
@@ -382,6 +542,10 @@ function resetScene() {
     }
     firstFrameStart = null;
     firstFrameLogged = false;
+    // [HUD 2026-12-03] 停帧/换场景后，滑动窗口里的旧帧间隔不再代表当前负载 ⇒ 清空（否则切场景后
+    //   第一次平均会把"上一轮的最后一帧 → 本轮第一帧"那段空档算进去）。
+    fpsWindow.length = 0;
+    hudLastFrameAt = 0;
 }
 
 function showProgress() {
@@ -526,6 +690,8 @@ async function loadFromUrl(url: string) {
         await SPLAT.PLYLoader.LoadAsync(url, scene, (progress) => {
             progressIndicator.value = progress * 100;
         });
+        // [HUD 2026-12-03] 数据已就绪 ⇒ 用 PLYLoader 发布的真实统计刷新面板（Model / Prep / VRAM）
+        updateModelInfo();
         adjustPixelRatio();
         applySceneTweaks();
         await applyFluxCameraDefault();
@@ -554,6 +720,8 @@ async function loadFile(file: File) {
         await SPLAT.PLYLoader.LoadFromFileAsync(file, scene, (progress) => {
             progressIndicator.value = progress * 100;
         });
+        // [HUD 2026-12-03] 本地文件同样用真实统计刷新面板
+        updateModelInfo();
     } catch (err) {
         console.error("Failed to load file:", err);
         flashLoadError(`加载失败：${file.name}\n${err instanceof Error ? err.message : String(err)}`);
@@ -727,9 +895,66 @@ function stopLoop(): void {
     loopRunning = false;
 }
 
-/** [2026-10-13] `?lr=1` 载荷自证：加载完成后确认低秩载荷确实挂上了（缺了就会全黑，见 startLoop 注释）。 */
+/**
+ * [HUD 2026-12-03] 面板上的**低秩开关按钮**（页面可见的 UI 开关，不是 URL 参数）。
+ *
+ * 为什么点一下要重载页面：`LR_ENABLED`（`RenderProgram.ts:165`）和 `LOW_RANK_RENDER_ENABLED`
+ * （`PLYLoader.ts:29`）都是**模块级 const**，在 import 那一刻就固化；解码路径（低秩是否做 `C@B`
+ * 重建、是否产出 3 张全 SH 纹理）也在加载时定死 ⇒ 运行期改不了。所以按钮只做两件事：
+ *   ① 翻转 URL 里的 `lr`（0 ⇄ 1，`scene=` 等其余参数原样保留）；
+ *   ② 重载页面，让加载器与渲染器按新值重新初始化。
+ *
+ * 当前 URL 没有 `shcache=frag`（例如 `?arm=base`）时按钮禁用：低秩的 rank 纹理与共享基 UBO
+ * 只在 `shcache=frag` 的片元生产遍里上传/绑定（`RenderProgram.ts:3207-3259`），
+ * 此时开 `lr=1` 只会得到"只画 DC 项、画面发灰"。
+ */
+function setupLrToggle(): void {
+    const q = new URLSearchParams(location.search);
+    const lrOn = q.get("lr") === "1";
+    const fragArm = q.get("shcache") === "frag";
+
+    hudLrToggle.textContent = `低秩 LR: ${lrOn ? "ON" : "OFF"}`;
+    hudLrToggle.classList.toggle("on", lrOn);
+    hudLrToggle.classList.toggle("off", !lrOn);
+
+    if (!fragArm) {
+        hudLrToggle.disabled = true;
+        hudLrToggle.title =
+            "当前 URL 没有 shcache=frag（非 frag 臂）：低秩 rank 纹理只在片元生产遍里上传绑定，开了会发灰";
+        hudLrHint.textContent = "（当前臂无 shcache=frag，开关不可用；去掉 arm=base 即可）";
+        return;
+    }
+
+    hudLrHint.textContent = lrOn ? "点一下切到全 SH（lr=0，136 B/点）" : "点一下切回低秩（lr=1，72 B/点）";
+    hudLrToggle.title = `当前 ${lrOn ? "lr=1（低秩 rank 纹理）" : "lr=0（全 SH）"}；点击后重载页面生效`;
+    hudLrToggle.addEventListener("click", () => {
+        const next = new URLSearchParams(location.search);
+        next.set("lr", lrOn ? "0" : "1");
+        console.info(`[lr] 切换 ${lrOn ? "1 → 0" : "0 → 1"}（低秩 ⇄ 全 SH），重载页面…`);
+        location.href = `${location.pathname}?${next.toString()}`;
+    });
+}
+
+/**
+ * [2026-10-13] `?lr=1` 载荷自证：加载完成后确认低秩载荷确实挂上了（缺了就会全黑，见 startLoop 注释）。
+ * [2026-12-03] 追加"不报错但画面错"的组合告警：`lr=1` 若没有 `shcache=frag`，rank 纹理与共享基 UBO
+ *   只在片元生产遍里上传/绑定（`RenderProgram.ts:3207-3259`），主 pass 采不到 `a_j` ⇒ 只剩 DC 项 ⇒ 画面发灰。
+ *   `lr=0` 则是正常的全 SH 路径，这里只回显一行 info 便于和部署臂对照。
+ */
 function logLowRankSelfCheck(): void {
-    if (!new URLSearchParams(location.search).has("lr")) return;
+    const q = new URLSearchParams(location.search);
+    if (!q.has("lr")) return;
+    if (q.get("lr") !== "1") {
+        console.info("[lr] lr=0 ⇒ 全 SH 路径（加载期重建 45 维 + 3 张 SH 纹理）");
+        return;
+    }
+    if (q.get("shcache") !== "frag") {
+        console.warn(
+            "[lr] lr=1 但缺少 shcache=frag ⇒ 低秩 rank 纹理/共享基 UBO 只在片元生产遍里上传绑定" +
+                "（RenderProgram.ts:3207-3259），主 pass 采不到 a_j ⇒ 只画 DC 项、画面发灰。" +
+                "请改用 ?shcache=frag&lr=1&nocolortx=1（即默认部署臂，或 ?arm=full）",
+        );
+    }
     const splat = scene.objects.find((o) => o instanceof SPLAT.Splat) as SPLAT.Splat | undefined;
     const lowRank = (splat?.data as unknown as { sphericalHarmonics?: { lowRank?: unknown } } | undefined)
         ?.sphericalHarmonics?.lowRank;
@@ -841,7 +1066,7 @@ function main() {
             console.log(`First Frame: ${elapsedSeconds.toFixed(3)} s`);
             firstFrameLogged = true;
         }
-        updateFps();
+        updateHUD(nowMs);
 
         if (perf.enabled && nowMs - lastSummaryAt >= 1000) {
             flushPerfSummary();
@@ -853,6 +1078,8 @@ function main() {
 
     handleResize();
     window.addEventListener("resize", handleResize);
+    // [HUD 2026-12-03] 面板上的低秩开关按钮：尽早绑定，加载中/加载失败时也能点（切换 = 改 URL + 重载）
+    setupLrToggle();
     void populateSceneSelector();
     // [2026-10-13] **不再在这里无条件起 RAF**：数据没齐就渲染会让 `?lr=1` 每帧抛错、画面全黑
     //   （与 bench-view.ts 同一修复）。循环改由加载完成后 `startLoop()` 启动；

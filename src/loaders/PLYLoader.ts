@@ -34,6 +34,30 @@ const LOW_RANK_RENDER_ENABLED: boolean = (() => {
     }
 })();
 
+/**
+ * [HUD 2026-12-03] 本轮加载的**真实**统计（demo.ts 的 HUD 只从这里取数，不做任何猜测）：
+ *   · `sizeBytes`  —— 实际读入的 PLY/QPLY 字节数（= `plyData.byteLength`）
+ *   · `downloadMs` —— 读取耗时（fetch / FileReader → 内存缓冲就绪）
+ *   · `decodeMs`   —— 解码耗时（缓冲 → `Splat` 数据就绪，含 worker 并行解码与合并）
+ *   · `prepMs`     —— 准备总耗时（`downloadMs + decodeMs`，即"开始读取 → 数据可渲染"）
+ *   · `finishedAt` —— 数据就绪的 `performance.now()` 时间戳（demo.ts 据此再算首帧延迟）
+ *
+ * 同时挂到 `window.__LAST_LOAD_STATS__`，便于在控制台直接核对：
+ *   `__LAST_LOAD_STATS__` ⇒ `{ sizeBytes: 6564642, downloadMs: 2240, decodeMs: 195, prepMs: 2435, finishedAt: 12345.67 }`
+ */
+type LoadStats = {
+    sizeBytes: number;
+    downloadMs: number;
+    decodeMs: number;
+    prepMs: number;
+    finishedAt: number;
+};
+
+function publishLoadStats(stats: LoadStats): void {
+    if (typeof window === "undefined") return;
+    (window as unknown as { __LAST_LOAD_STATS__?: LoadStats }).__LAST_LOAD_STATS__ = stats;
+}
+
 type PlyProperty = {
     name: string;
     type: string;
@@ -117,7 +141,35 @@ class PLYLoader {
     ): Promise<Splat> {
         const inputBuffer = arrayBuffer as ArrayBuffer;
         const arrayStart = loadStart ?? performance.now();
+        // [HUD 2026-12-03] 分两段计时：
+        //   `arrayStart`（调用方给的"开始读取"时刻，LoadAsync / LoadFromFileAsync 都传了）→ `decodeStart`
+        //   这一段是**读取**（fetch / FileReader）；`decodeStart` → 数据就绪这一段是**解码**。
+        //   注意 `sizeBytes` 必须在解码前取：低秩并行解码会把 `inputBuffer` transfer 给 worker（byteLength 变 0）。
+        const sizeBytes = inputBuffer.byteLength;
+        const decodeStart = performance.now();
+        try {
+            return await this._loadFromArrayBufferCore(inputBuffer, scene, format, arrayStart, signal);
+        } finally {
+            // 成功 / 失败 / 被中止都会走到这里 ⇒ HUD 拿到的永远是"本轮真实发生了什么"。
+            const finishedAt = performance.now();
+            publishLoadStats({
+                sizeBytes,
+                downloadMs: Math.max(0, decodeStart - arrayStart),
+                decodeMs: finishedAt - decodeStart,
+                prepMs: finishedAt - arrayStart,
+                finishedAt,
+            });
+        }
+    }
 
+    /** 解码主体。`LoadFromArrayBuffer` 只负责计时与统计发布（见上），这里保持原有逻辑逐字不变。 */
+    private static async _loadFromArrayBufferCore(
+        inputBuffer: ArrayBuffer,
+        scene: Scene,
+        format: string,
+        arrayStart: number,
+        signal?: AbortSignal,
+    ): Promise<Splat> {
         if (IsLowRankQPLY(inputBuffer)) {
             return await this._LoadLowRankQPLYFromArrayBuffer(inputBuffer, scene, arrayStart, signal);
         }
@@ -589,3 +641,4 @@ class PLYLoader {
 }
 
 export { PLYLoader };
+export type { LoadStats };
