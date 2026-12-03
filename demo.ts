@@ -19,12 +19,7 @@ import type { OffscreenGateSample, OffscreenProtocolResult } from "./bench/bench
 //     必须与 bench 逐字同源，否则两处读数不可比）；
 //   · **预热/批数/帧数不用 `OFFSCREEN_DEFAULTS`**（那是桌面长测的 90 + 5×300 = 1590 帧）：演示页默认走
 //     移动端短促协议 20 + 5×20 = 120 帧，见下方 `DEMO_BENCH_DEFAULTS`（手机连续满载十几秒会热降频）。
-import {
-    meanStd,
-    offscreenMaxFencesInFlight,
-    offscreenSyncMode,
-    param as benchParam,
-} from "./bench/bench-shared";
+import { meanStd, offscreenMaxFencesInFlight, offscreenSyncMode, param as benchParam } from "./bench/bench-shared";
 import type { ThroughputDriver } from "./bench/bench-shared";
 
 const canvas = document.getElementById("canvas") as HTMLCanvasElement;
@@ -48,9 +43,7 @@ const hudFpsDetail = document.getElementById("hud-fps-detail") as HTMLDivElement
 const hudArmLine = document.getElementById("hud-arm") as HTMLDivElement;
 const hudBenchLine = document.getElementById("hud-bench") as HTMLDivElement;
 const hudBenchBtn = document.getElementById("hud-bench-btn") as HTMLButtonElement;
-const hudTierButtons = Array.from(
-    document.querySelectorAll<HTMLButtonElement>("#hud-controls .tier-btn"),
-);
+const hudTierButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("#hud-controls .tier-btn"));
 const fileInput = document.getElementById("file-input") as HTMLInputElement;
 const dropZone = document.getElementById("drop-zone") as HTMLDivElement;
 // [2026-10-13] "默认部署臂"的 URL 注入**已移到 index.html 的 <head> 内联脚本**：加载器/渲染器都在初始化时
@@ -375,7 +368,9 @@ function updateModelInfo(): void {
             `prep=${prepTimeMs.toFixed(0)} ms (load ${prepLoadMs.toFixed(0)} + decode ${prepDecodeMs.toFixed(0)} + ` +
             `upload ${prepUploadMs >= 0 ? prepUploadMs.toFixed(0) : "-"}), ` +
             `vram=${(vramTotalBytes / 1e6).toFixed(2)} MB = ` +
-            vram.parts.map((p) => `${p.name} ${(p.bytes / 1e6).toFixed(2)}MB(${p.perPoint.toFixed(0)}B/pt)`).join(" + ") +
+            vram.parts
+                .map((p) => `${p.name} ${(p.bytes / 1e6).toFixed(2)}MB(${p.perPoint.toFixed(0)}B/pt)`)
+                .join(" + ") +
             ` ⇒ ${vramPerPoint.toFixed(0)} B/pt；对照 ${vram.otherLabel} ${(vram.otherBytes / 1e6).toFixed(2)} MB`,
     );
 }
@@ -1641,9 +1636,7 @@ function benchArmCheck(): string {
     if (level === 1 && arm.arm.includes("+notx-rejected")) {
         problems.push("notx 被运行期否决（多对象场景？）⇒ 与规范臂不同");
     }
-    return problems.length > 0
-        ? `\n  ⚠ 臂自证不一致：${problems.join("；")}`
-        : ` · 臂自证 ✓ ${arm.arm}`;
+    return problems.length > 0 ? `\n  ⚠ 臂自证不一致：${problems.join("；")}` : ` · 臂自证 ✓ ${arm.arm}`;
 }
 
 /**
@@ -1689,7 +1682,7 @@ async function runOffscreenBenchmark(): Promise<void> {
         gl,
         offscreenMaxFencesInFlight(),
         mode,
-        { withTargetBound: <T,>(fn: () => T): T => renderer.withOffscreenTargetBound(fn) },
+        { withTargetBound: <T>(fn: () => T): T => renderer.withOffscreenTargetBound(fn) },
         timer,
     );
     // 驱动：本页没有 `benchmode=`，`bench-shared.throughputDriver()` 会退回 `raf`（在屏口径），

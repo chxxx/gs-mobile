@@ -166,3 +166,27 @@ _verify/
 
 # ---- 根目录一次性 scratch（探针输出、构建日志等临时文件）----
 _tmp_*
+
+# ════════════════════════════════════════════════════════════════════════════
+# [2026-12-03] 公开仓库精简：以下内容**只留在本地**，不入库（GitHub 公开可见）。
+#   判定依据：站点构建（vite.site.config.js）、CI（lint / test / deploy-pages）、
+#   演示页运行时（index.html、demo.ts、bench*.html）都不引用它们。
+#   ⚠ 两条反选是**硬依赖**，删了构建/CI 会直接失败，勿动：
+#     · tools/ch7/ch7_report_middleware.mjs    ← vite.config.js / vite.site.config.js import
+#     · tools/eval/fetch_reduced3dgs_assets.py ← .github/workflows/deploy-pages.yml 调用
+#   ⚠ 未列入本节、**必须保留**的还有：examples/（lint 通配符 targets）、
+#     bench/*.test.ts（npm run test 的 vitest 用例）——删了会让 CI 报"无匹配文件"。
+# ════════════════════════════════════════════════════════════════════════════
+
+# 论文第6/7章写作素材与内部部署记录（含实测原始口径、内部路径、真机记录）
+docs/thesis/
+docs/DEPLOYMENT.md
+docs/ADAPTIVE_QUALITY.md
+docs/A_B_GUIDE.md
+docs/部署使用说明.md
+
+# 第7章跑批 / 门禁 / 报表脚本与对照方法工具（作者本机一次性使用，页面不加载）
+tools/ch7/*
+!tools/ch7/ch7_report_middleware.mjs
+tools/eval/*
+!tools/eval/fetch_reduced3dgs_assets.py
