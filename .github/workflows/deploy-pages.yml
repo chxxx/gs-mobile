@@ -2,7 +2,9 @@ name: Build & Deploy to GitHub Pages (pages branch)
 
 on:
     push:
-        branches: [main, cleanup/resume-prep]
+        # 只有 main 可以发布线上站点：其它分支（如 cleanup/resume-prep）是历史快照，
+        # 内容可能落后（例如 scenes.json 只有 3 个场景），一旦触发部署会覆盖 pages 分支。
+        branches: [main]
     workflow_dispatch:
 
 permissions:
