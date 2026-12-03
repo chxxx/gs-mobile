@@ -190,3 +190,6 @@ tools/ch7/*
 !tools/ch7/ch7_report_middleware.mjs
 tools/eval/*
 !tools/eval/fetch_reduced3dgs_assets.py
+
+# 第7章对比方法资产清单（含内部口径，不入公开仓库）
+docs/BENCH_ASSETS.md
