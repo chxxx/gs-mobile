@@ -3,7 +3,32 @@ import { perf, GpuFrameTimer } from "./src/utils/PerfDebug";
 // [2026-12-03] ⚡ 离屏吞吐基准直接复用 bench 那套仪器（同一份实现 ⇒ 页面按钮与 bench 的数同口径）：
 //   `NonBlockingFrameGate` = 驱动/收口（gputimer / batch 两种模式），`OffscreenGpuTimer` = GPU 计时查询。
 import { NonBlockingFrameGate, OffscreenGpuTimer } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
-import type { OffscreenSyncMode } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
+// [2026-12-03 校准] **协议内核也直接用 bench 的那一份**（`bench/bench-offscreen.ts`）：
+//   它只 import `bench-shared` 的纯逻辑、不 import `src/` 下任何渲染代码（见该文件头部的依赖约束），
+//   所以可以安全地被打进演示页。此前 demo 里手抄了一份 `runBenchProtocol`，与内核是**两份代码**
+//   ⇒ 预热/批数/帧数/让出频率/口径守卫必然漂移（这正是"①③一样、②更慢"被当成 bug 的一半原因）。
+import {
+    resolveOffscreenSyncMode,
+    resolveTimingWindowFromUrl,
+    runOffscreenProtocol,
+    syncPolicyLabelWithNote,
+} from "./bench/bench-offscreen";
+import type { OffscreenGateSample, OffscreenProtocolResult } from "./bench/bench-offscreen";
+// 参数解析/缺省值/驱动选择与 bench 共用同一份实现（`bench-shared.ts` 同样不 import `src/`）：
+//   `warmup=90 / runs=5 / frames=300 / tickevery=16 / sync=gputimer / fences=3` 全部与论文协议逐字一致
+//   （见 `OFFSCREEN_DEFAULTS` 与 `offscreen*()` 的注释）。
+import {
+    OFFSCREEN_DEFAULTS,
+    meanStd,
+    offscreenFramesPerRun,
+    offscreenMaxFencesInFlight,
+    offscreenRunCount,
+    offscreenSyncMode,
+    offscreenTickEvery,
+    offscreenWarmupFrames,
+    param as benchParam,
+} from "./bench/bench-shared";
+import type { ThroughputDriver } from "./bench/bench-shared";
 
 const canvas = document.getElementById("canvas") as HTMLCanvasElement;
 const progressDialog = document.getElementById("progress-dialog") as HTMLDialogElement;
@@ -997,9 +1022,18 @@ function navigateWithTeardown(url: string, replace = false): void {
  * 三档 = 论文臂表里连续的三行（`docs/thesis/ch7_stage2_o1.md` §2），按钮文案与臂名逐字对应：
  *
  *   ① Baseline Vert    level=0  不注入任何臂参数 ⇒ 顶点着色器逐点求 SH（历史基线臂 `base`）
- *   ② Expand Ablation  level=1  `shcache=frag&lr=0&notx=1&nocolortx=1` ⇒ 片元生产遍 + **全 SH 展开**
+ *   ② Expand Ablation  level=1  `shcache=frag&notx=1&nocolortx=1` ⇒ 片元生产遍 + **全 SH 展开**
  *   ③ Ours (LR-7)      level=2  `shcache=frag&lr=1&notx=1&nocolortx=1` ⇒ 片元生产遍 + 低秩 rank=7
  *
+ * [2026-12-03 校准] 参数串与仓库里的**规范臂串逐字一致**（不再自创写法）：
+ *   · ② = `docs/thesis/ch7_stage2_o1.md` §2 第 4 行 `frag+notx+nocolortx` = `&shcache=frag&notx=1&nocolortx=1`，
+ *     与 `tools/ch7/ch7_color_gate.ps1` 的 `fragboth` 逐字相同；**不带 `lr`**（`lr=0` 与不写在
+ *     `RenderProgram.ts:167` 的 `=== "1"` 判据下完全等价，但会让链接无法与规范臂串逐字对拷）。
+ *   · ③ = 论文报数臂 FINAL `&shcache=frag&lr=1&notx=1&nocolortx=1`
+ *     （`ch7_stage2_o1.md` §2 第 6 行、`ch7_color_gate.ps1` 的 `lrboth`、`ch7_c_links_final.py:23`、
+ *     `ch7_offscreen_batch_20261008.md` §7、`ch7_strip_ct_ablation.md` §"部署臂（FINAL）完整口径"）。
+ *   · `notx=1` 属于规范臂（不是可选加速），带运行期自证"单对象"：多对象场景会被判
+ *     `+notx-rejected` 并作废该轮（`RenderProgram.ts:1774-1784`）。
  * ②→③ 只差 `lr` 一个开关（这正是论文里"低秩展开 vs 全 SH 展开"的消融对，唯一变量）；
  * ①→② 换的是整条 SH 求值路径（顶点着色器逐点 → 片元生产遍一次算完 + `notx` 把 M 提到 uniform）。
  *
@@ -1021,7 +1055,8 @@ function tierUrlParams(level: number): Record<string, string | null> {
     // ②③ 都以片元生产遍为前提（低秩 rank 纹理与共享基 UBO 只在那一遍里上传/绑定）
     return {
         shcache: "frag",
-        lr: level === 2 ? "1" : "0",
+        // ② 是 `frag+notx+nocolortx`：规范臂串里**没有** `lr`（`lr=0` 与不写等价，见上）
+        lr: level === 2 ? "1" : null,
         notx: "1",
         nocolortx: "1",
         arm: null,
@@ -1033,13 +1068,14 @@ function tierUrlParams(level: number): Record<string, string | null> {
  * 优先信 `level=`（`index.html` 的 head 脚本会把三档参数写全，见那里的注释）；
  * 手工拼的臂链接（显式 `?shcache=…&lr=…`，head 脚本不覆盖）则按参数反推，
  * 保证按钮高亮与 `__CH7_ARM__.arm` 说的是同一件事。
+ * `lr` 的判据与 `RenderProgram.ts:167` 同源（`=== "1"`）⇒ 显式 `lr=0` / 不写 `lr` 都落到 ②。
  */
 function detectTierLevel(): 0 | 1 | 2 {
     const q = new URLSearchParams(location.search);
     const lv = parseInt(q.get("level") || "", 10);
     if (lv === 0 || lv === 1 || lv === 2) return lv as 0 | 1 | 2;
     if (q.get("shcache") !== "frag") return 0; // 没有片元生产遍 ⇒ 顶点路径 = 基线档
-    return q.get("lr") === "0" ? 1 : 2;
+    return q.get("lr") === "1" ? 2 : 1;
 }
 
 /** 当前生效的臂（`__CH7_ARM__` 由 RenderProgram 在首帧发布）+ 档位，写到面板上。 */
@@ -1088,6 +1124,25 @@ function switchTier(level: number): void {
 }
 
 /**
+ * `__CH7_ARM__` 由 `RenderProgram.publishEffectiveArm()` 在**首帧**才发布（`RenderProgram.ts:1769-1833`），
+ * 而 `setupTierSwitch()` 跑在场景加载之前 ⇒ 直接读只会得到 `Arm: --`。
+ * 这里轮询到出现为止（最多 `deadlineMs`）：面板上的臂标签必须反映**实际生效**的臂，
+ * 它是"链接标 A 实跑 B"的唯一现场证据（仓库纪律见 `docs/thesis/ch7_stage0_report.md`）。
+ */
+function watchArmPublish(deadlineMs = 20000): void {
+    const t0 = performance.now();
+    const tick = (): void => {
+        if ((window as unknown as { __CH7_ARM__?: unknown }).__CH7_ARM__) {
+            refreshArmLine();
+            return;
+        }
+        if (performance.now() - t0 > deadlineMs) return;
+        window.setTimeout(tick, 250);
+    };
+    window.setTimeout(tick, 250);
+}
+
+/**
  * 绑定三档按钮 + ⚡ 离屏吞吐按钮。尽早调用（`main()` 里）：加载中 / 加载失败时也能点，
  * 切档本身就是"换个配置重载"，不依赖当前场景是否加载成功。
  */
@@ -1103,7 +1158,12 @@ function setupTierSwitch(): void {
     });
     refreshTierButtons();
     refreshArmLine();
-    updateBenchLine(`Bench: 未运行（点 ⚡ 跑 1600×1063 离屏吞吐；当前 ${TIER_PREFIX[active]} ${TIER_NAMES[active]}）`);
+    watchArmPublish();
+    updateBenchLine(
+        `Bench: 未运行（点 ⚡ 跑 ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏吞吐：` +
+            `${OFFSCREEN_DEFAULTS.warmupFrames} 预热 + ${OFFSCREEN_DEFAULTS.numRuns}×${OFFSCREEN_DEFAULTS.framesPerRun} 帧；` +
+            `当前 ${TIER_PREFIX[active]} ${TIER_NAMES[active]}）`,
+    );
 }
 
 // ============================================================================================
@@ -1116,28 +1176,44 @@ function setupTierSwitch(): void {
  * 并用 `MessageChannel` 宏任务链驱动（`setTimeout(0)` 会被 4 ms 钳制、rAF 会被刷新率封顶），
  * 于是读数反映的是**渲染吞吐**而不是屏幕刷新率。
  *
- * 协议与 `bench/bench-offscreen.ts` 的 `runOffscreenProtocol` 同构（同一套离屏 FBO + 直接复用
- * `OffscreenBenchTarget.ts` 的 `NonBlockingFrameGate` / `OffscreenGpuTimer` 做驱动与收口）：
- *   ① 目标：`1600×1063` 离屏 FBO（与论文表 5.16 的 `?res=1600x1063` 同口径）；
- *   ② 驱动：`MessageChannel` 宏任务链，每 `tickevery` 帧让出一次事件循环（手机实测逐帧让出会被
- *      驱动节奏卡住；`tickevery` 与 bench 的 `?tickevery=` 同名同义）；
- *   ③ 预热 `warmup` 帧（不计时，末尾排空一次）→ `runs` 批 × `frames` 帧，每批末排空（各批互不干扰）；
- *   ④ 计时口径：有 `EXT_disjoint_timer_query_webgl2` 就用 **GPU 真实执行毫秒**（本环境里
- *      `finish()` / `clientWaitSync` / 1×1 `readPixels` 都不保证阻塞，墙钟只能测到"提交速率"）；
- *      没有就退回 `batch` 墙钟（计时终点取在排空**之后**），并带物理上限守卫（>5000 FPS 只可能是提交速率）。
+ * ## [2026-12-03 校准] 协议内核改为**直接调用** `bench/bench-offscreen.ts` 的 `runOffscreenProtocol`
  *
- * 相机在基准期间**保持不动**：与 `bench-offscreen` 一致（不动相机才能和表 5.16 的数对齐），
- * 也因此**不调** `controls.update()`（否则上一段拖拽的阻尼惯性会把"静止档"变成"运动档"）。
- * URL 可覆盖：`?warmup=N`、`?frames=N`、`?runs=N`、`?tickevery=N`。
+ * 此前 demo 里手抄了一份 `runBenchProtocol`，与 bench 是**两份代码**，于是口径必然漂移。核对后
+ * 逐项对齐（现在连代码都是同一份）：
+ *   ① 批次内提交方式 —— bench 的 `renderFrame` 就是 `this.frameRender()` → `renderer.render(scene, camera)`
+ *      （`bench-measure.ts:624-628`），`beforeFrame` / `afterFrame` 与它**在同一次同步迭代里**；
+ *      宏任务让出只发生在 `i % tickEvery === 0`（`bench-offscreen.ts:519/548`），缺省 16 帧一次。
+ *      ⇒ 不存在"每帧过一次 MessageChannel / 等 Fence Gate"的拆流水线问题；本页与它逐字同构。
+ *   ② 预热/批数/帧数 —— 用 `OFFSCREEN_DEFAULTS`（warmup 90 / runs 5 / frames 300，`bench-shared.ts:486`）。
+ *      旧的 20/3×20 只有论文协议的 1/15 采样量，桌面同臂漂移（仓库实测 620 vs 368，见
+ *      `docs/thesis/ch7_desktop_investigation_status.md` §30）足以把档位差完全抹平。
+ *   ③ 同步策略 —— `resolveOffscreenSyncMode(offscreenSyncMode(), timer.supported)`，与
+ *      `BenchCase.enableOffscreenTarget()`（`bench-measure.ts:484-500`）同一条回落链；
+ *      `timingEndAfterDrain` 只在 `batch` 且 `?twindow=drain`（缺省）时打开，与 `bench-measure.ts:600-612` 一致。
+ *   ④ 驱动 —— `throughputDriver()`；本页没有 `benchmode=`，缺省会是 `raf`（在屏口径），
+ *      因此这里显式落到 `msgchannel`（离屏协议口径），`?driver=` 可覆盖。
+ *
+ * ## 相机 / 焦距 / 分辨率：与 `cam=flux&res=1600x1063` **逐字同参**
+ * 这是"三档读数不可比"的第二个真因（详见 `runOffscreenBenchmark` 里的长注释）：
+ *   bench 的 `cam=flux` 是 `camera.data.fx = asset.focal_px`（**1159.588，不随画布缩放**，
+ *   `bench-measure.ts:1539-1540`），而演示页的交互视口把焦距按 `canvasW/1959` 缩放过
+ *   （`applyFluxCameraDefault`），若基准期间再按 `1600/savedW` 缩一次，得到 fx=947.2 ⇒ 水平 FOV 80.4°，
+ *   而 bench 是 69.2° ⇒ 取景/像素负载都不同。所以基准期间**把 fx/fy 钉成 focal_px**。
+ *
+ * URL 可覆盖：`?warmup= / ?frames= / ?runs= / ?tickevery= / ?sync= / ?fences= / ?twindow= / ?driver= / ?benchfocal=`。
  */
 const BENCH_TARGET_W = 1600;
 const BENCH_TARGET_H = 1063;
-const BENCH_WARMUP_DEFAULT = 20;
-const BENCH_FRAMES_DEFAULT = 20;
-const BENCH_RUNS_DEFAULT = 3;
-const BENCH_TICK_EVERY_DEFAULT = 16;
-/** 物理上限守卫（与 `bench-shared.ts` 的 `OFFSCREEN_MAX_PLAUSIBLE_FPS` 同值）。 */
-const BENCH_MAX_PLAUSIBLE_FPS = 5000;
+/**
+ * `bench/data/bench-flux-camera.json` 的 `focal_px`（Flux 原代码的像素焦距）。
+ * bench 的 `cam=flux` 把它**原样**写进 `camera.data.fx/fy`（`bench-measure.ts:1539`），
+ * 不随画布宽缩放 ⇒ 配 `res=1600x1063` 时水平 FOV = 2·atan(800/1159.588) ≈ 69.2°。
+ * 演示页要能和表 5.16 并列，必须用同一个像素焦距。
+ */
+const BENCH_FOCAL_PX = 1159.5880733038064;
+/** 物理上限守卫在**内核里**（`bench-offscreen.ts` 的 `OFFSCREEN_MAX_PLAUSIBLE_FPS = 5000`），此处不再重复一份。 */
+/** `sessionStorage` 键：记住上一档的基准现场（分辨率/焦距/机位），用于跨档一致性自检。 */
+const BENCH_SIGNATURE_KEY = "gsm-demo-bench-signature-v1";
 
 /** 是否正在跑离屏基准（期间：档位按钮禁用、rAF 停帧、切档被忽略）。 */
 let benchRunning = false;
@@ -1146,206 +1222,213 @@ function updateBenchLine(text: string): void {
     hudBenchLine.textContent = text;
 }
 
-/** 读整数型 URL 参数（缺省 / 非法 / 小于下限都退回 fallback）。 */
-function benchParamInt(key: string, fallback: number, min: number): number {
-    try {
-        const raw = new URLSearchParams(location.search).get(key);
-        if (raw === null) return fallback;
-        const n = parseInt(raw, 10);
-        return Number.isFinite(n) && n >= min ? n : fallback;
-    } catch {
-        return fallback;
-    }
-}
-
-/** 中位数（空数组 ⇒ 0）。 */
-function benchMedian(values: number[]): number {
-    if (values.length === 0) return 0;
-    const sorted = [...values].sort((a, b) => a - b);
-    const mid = sorted.length >> 1;
-    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-/** 均值 + 样本标准差（样本数 < 2 时 std = 0）。 */
-function benchMeanStd(values: number[]): { mean: number; std: number; n: number } {
-    const n = values.length;
-    if (n === 0) return { mean: 0, std: 0, n: 0 };
-    const mean = values.reduce((a, b) => a + b, 0) / n;
-    if (n < 2) return { mean, std: 0, n };
-    const variance = values.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1);
-    return { mean, std: Math.sqrt(variance), n };
+/** 把门的累计诊断快照成 bench 内核要的形状（与 `BenchCase.offscreenGateSample()` 逐字同构）。 */
+function benchGateSample(gate: NonBlockingFrameGate): OffscreenGateSample {
+    return {
+        fenceWaitMs: gate.waitTotalMs,
+        fencesMax: gate.maxInFlightSeen,
+        fencesLimit: gate.maxInFlight,
+        forcedDrains: gate.forcedDrains,
+        firstPollSignaled: gate.firstPollSignaled,
+    };
 }
 
 /**
- * `MessageChannel` 宏任务让出（与 `bench-shared.ts` 的 `nextMacrotask` 同一思路）。
- * 单例 channel + 等待队列：`postMessage` 的回调排在当前任务之后，且不受 `setTimeout` 的 4 ms 钳制。
+ * 结果 → 面板文字（**两个口径同时给**，不二选一）。
+ *
+ * 为什么必须同时显示：`OffscreenGpuTimer.begin()/end()`（`OffscreenBenchTarget.ts:259/291`）由
+ * `gate.beginFrame()/afterFrame()`（同文件 783/826）包在 **`renderer.render()` 的前后** ⇒ 它量的是
+ * "这一帧在 GPU 上真正执行了多少毫秒"，**含 `shcache=frag` 的生产遍 + FBO 切换 + 主 pass**。
+ * 而墙钟口径在 `gputimer` 模式下只量到 CPU 提交速率（本环境 `finish()`/`clientWaitSync` 都不阻塞，
+ * 实测会出现 37k–67k FPS 这种物理上不可能的数），在 `batch` 模式下则把 run 末一次排空算进窗口。
+ * 两个口径在"双 pass + FBO 切换"的档位（②③）上**必然不同**，只报一个就无法判断差异来自哪一侧。
  */
-let benchTickChannel: MessageChannel | null = null;
-const benchTickWaiters: Array<() => void> = [];
-
-function benchTick(): Promise<void> {
-    return new Promise<void>((resolve) => {
-        if (!benchTickChannel) {
-            const channel = new MessageChannel();
-            channel.port1.onmessage = () => {
-                const next = benchTickWaiters.shift();
-                if (next) next();
-            };
-            channel.port1.start();
-            benchTickChannel = channel;
-        }
-        benchTickWaiters.push(resolve);
-        benchTickChannel.port2.postMessage(0);
-    });
-}
-
-/** 一批的结果。 */
-interface BenchRunSample {
-    frames: number;
-    elapsedMs: number;
-    fps: number;
-    /** 该批 GPU 计时样本的中位数（ms；本批没取到样本 ⇒ null）。 */
-    gpuMs: number | null;
-}
-
-/** 整轮结果：`fps` 是主指标（有 GPU 计时样本时用 GPU 口径）。 */
-interface BenchOutcome {
-    mode: OffscreenSyncMode;
-    runs: BenchRunSample[];
-    /** 墙钟口径的每批 FPS 均值（副指标：`fps` 用 GPU 口径时，这里仍给墙钟供对照） */
-    fpsMean: number;
-    /** 主指标的标准差（与 `fps` 同口径） */
-    fpsStd: number;
-    /** 主指标 FPS（GPU 口径可用时 = GPU 口径） */
-    fps: number;
-    fpsSource: "gpu-timer" | "wall-clock";
-    /** 全部 GPU 计时样本的中位数（ms；不可用 ⇒ null） */
-    gpuMs: number | null;
-    /** 读数是否物理可信（false 时 `note` 说明原因） */
-    plausible: boolean;
-    note: string;
-    warmup: number;
-    framesPerRun: number;
-    runsCount: number;
+function formatBenchOutcome(o: OffscreenProtocolResult, syncLabel: string, extra: string): string {
+    const level = detectTierLevel();
+    const arm = (window as unknown as { __CH7_ARM__?: { arm: string } }).__CH7_ARM__;
+    const fps = (v: number | undefined): string => (v !== undefined && Number.isFinite(v) ? v.toFixed(1) : "-");
+    const ms = (v: number | undefined): string => (v !== undefined && Number.isFinite(v) ? v.toFixed(2) : "-");
+    // 【注意】内核的 `result.fps` 是**主指标**（有 GPU 样本时就是 GPU 口径，见 `bench-offscreen.ts:637-649`），
+    // 墙钟口径只在 `runs[].fps` 里 ⇒ 这里自己聚合，才能把两个口径同时列出来。
+    const wall = meanStd(o.runs.map((r) => r.fps));
+    const wallMs = wall.mean > 0 ? 1000 / wall.mean : undefined;
+    const gpuMean = o.gpuFps.n > 0 ? o.gpuFps.mean : undefined;
+    const head =
+        `Bench: ${TIER_PREFIX[level]} ${TIER_NAMES[level]} · arm=${arm?.arm ?? "?"} · level=${level}` +
+        ` · ${o.warmupFrames} 预热 + ${o.runs.length}×${o.framesPerRun} 帧 · ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏`;
+    const wallLine =
+        `\n  Wall FPS ${fps(wall.mean)} ±${fps(wall.std)}  (${ms(wallMs)} ms/帧)` +
+        `   每批 ${o.runs.map((r) => r.fps.toFixed(0)).join(" / ")}`;
+    const gpuLine =
+        `\n  GPU  FPS ${fps(gpuMean)} ±${fps(o.gpuFps.std)}  (${ms(o.gpuMsMedian)} ms/帧)` +
+        `   每批 ${o.runs.map((r) => (r.gpuFps !== undefined ? r.gpuFps.toFixed(0) : "-")).join(" / ")}`;
+    const ctx =
+        `\n  口径=${o.fpsSource} · 同步=${syncLabel}${o.driverCapped ? "(贴驱动地板)" : ""}` +
+        ` · GPU 样本 ${o.gpuSamples}/${o.gpuMisses} · 栅栏 ${o.fencesMax}/${o.fencesLimit}` +
+        ` · 让出 ${o.tickEvery} 帧/次 (${ms(o.tickMsMedian)} ms)${extra}`;
+    return (
+        head +
+        wallLine +
+        gpuLine +
+        ctx +
+        (o.plausible ? "" : `\n  ⚠ ${o.implausibleReason || o.note}`)
+    );
 }
 
 /**
- * 跑协议本体（预热 → runs × frames → 汇总）。**不含**分辨率/离屏目标/相机的保存与还原
- * （那是 `runOffscreenBenchmark` 的职责，保证异常时也能还原现场）。
+ * 跑协议本体 —— **直接调用 bench 的 `runOffscreenProtocol`**（`bench/bench-offscreen.ts`），
+ * 钩子接法与 `BenchCase.runOffscreenFrames()`（`bench-measure.ts:588-657`）逐项对齐：
+ *
+ *   · `beforeFrame` → `gate.beginFrame()`：`gputimer` 模式下 `timer.begin()`，其余模式空实现；
+ *   · `renderFrame` → `renderer.render(scene, camera)`：**一次同步提交整帧**（含 `shcache=frag` 的
+ *     片元生产遍 + 主 pass；`WebGLRenderer.render()` 在有离屏目标时自己 bind/unbind，见 `WebGLRenderer.ts:126-134`）；
+ *   · `afterFrame` → `gate.afterFrame()`：`gputimer` 下 `timer.end()` + `collect()`；`batch` 下**什么都不做**；
+ *   · `endRun` → `gate.drainAll()` + `timer.waitForPending()`：只在批末（计时区间之外）排空一次；
+ *   · `tickEveryFrames` → `offscreenTickEvery()`（缺省 16）：宏任务让出频率与 bench 同源。
+ *
+ * 因此"每帧切宏任务 / 每帧等栅栏"这条怀疑不成立：帧内是纯同步提交，`await` 只发生在每 16 帧
+ * （`bench-offscreen.ts:519` 预热、`:548` 计帧窗口，两处判据完全一样）。
  */
 async function runBenchProtocol(
     gate: NonBlockingFrameGate,
     timer: OffscreenGpuTimer,
-    mode: OffscreenSyncMode,
-): Promise<BenchOutcome> {
-    const warmup = benchParamInt("warmup", BENCH_WARMUP_DEFAULT, 0);
-    const framesPerRun = benchParamInt("frames", BENCH_FRAMES_DEFAULT, 1);
-    const runsCount = benchParamInt("runs", BENCH_RUNS_DEFAULT, 1);
-    const tickEvery = benchParamInt("tickevery", BENCH_TICK_EVERY_DEFAULT, 1);
-    // 计时终点：`batch` 模式必须取在**排空之后**（否则量到的只是 CPU 提交速率）；
-    // 其余模式取在末帧提交后，排空放在计时区间之外（与 bench 的 `timingEndAfterDrain` 同一判据）。
-    const timingEndAfterDrain = mode === "batch";
-
-    const renderFrame = () => {
-        gate.beginFrame();
-        renderer.render(scene, camera);
-        gate.afterFrame();
-    };
-    const endRun = async () => {
-        gate.drainAll();
-        // 把还在 GPU 队列里的计时查询等回来（发生在计时区间之外，不影响已取的点）
-        await timer.waitForPending(3000);
-    };
-
-    // ---- 预热（不计时；末尾排空一次，让第 1 批的起表点不背预热残留的 GPU 工作）----
-    updateBenchLine(`Bench: 预热 ${warmup} 帧…（${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 · ${mode}）`);
-    for (let i = 0; i < warmup; i++) {
-        if (i % tickEvery === 0) await benchTick();
-        renderFrame();
-    }
-    await endRun();
-    // 预热帧的 GPU 计时样本**不能进统计**：清空后 `gpuCursor` 从 0 起算，第 1 批只取本批样本
-    // （否则中位数会被预热期偏慢的样本拉高；`reset()` 只清样本，不动 `misses` 账目）。
-    timer.reset();
-
-    // ---- runsCount 批 × framesPerRun 帧 ----
-    const samples: BenchRunSample[] = [];
-    let gpuCursor = 0;
-    for (let run = 0; run < runsCount; run++) {
-        updateBenchLine(`Bench: 第 ${run + 1}/${runsCount} 批（${framesPerRun} 帧）…`);
-        // 起表点与 bench 逐字一致：**第 1 帧画完之后**才取 t0（协议口径，别改成画之前，
-        // 否则与表 5.16 的数不可比）。
-        let t0 = 0;
-        for (let i = 0; i < framesPerRun; i++) {
-            if (i % tickEvery === 0) await benchTick();
-            renderFrame();
-            if (i === 0) t0 = performance.now();
-        }
-        let t1 = performance.now();
-        // 计时终点取法见 `timingEndAfterDrain`；两种情况的排空都在"已取点"之后，
-        // 区别只在于 `batch` 的终点必须等排空完成（它的 elapsed 要覆盖本轮全部 GPU 执行）。
-        if (timingEndAfterDrain) {
-            await endRun();
-            t1 = performance.now();
-        } else {
-            await endRun();
-        }
-        const elapsedMs = t0 > 0 ? t1 - t0 : 0;
-        const runGpu = timer.samples.slice(gpuCursor);
-        gpuCursor = timer.samples.length;
-        samples.push({
-            frames: framesPerRun,
-            elapsedMs,
-            fps: elapsedMs > 0 ? framesPerRun / (elapsedMs / 1000) : 0,
-            gpuMs: runGpu.length > 0 ? benchMedian(runGpu) : null,
-        });
-    }
-
-    // ---- 汇总 ----
-    const wall = benchMeanStd(samples.map((s) => s.fps));
-    const gpuMsValues = samples.map((s) => s.gpuMs).filter((v): v is number => v !== null);
-    const gpu = benchMeanStd(gpuMsValues.filter((ms) => ms > 0).map((ms) => 1000 / ms));
-    const useGpu = mode === "gputimer" && gpu.n > 0;
-    let plausible = true;
-    let note = "";
-    if (mode === "gputimer" && gpu.n === 0) {
-        plausible = false;
-        note = `GPU 计时扩展可用，但一批有效样本都没取回（misses=${timer.misses}）⇒ 本次读数只能当参考`;
-    } else if (!useGpu && wall.mean > BENCH_MAX_PLAUSIBLE_FPS) {
-        plausible = false;
-        note =
-            `墙钟口径 ${wall.mean.toFixed(0)} FPS 超过物理上限 ${BENCH_MAX_PLAUSIBLE_FPS}` +
-            ` ⇒ 只反映 CPU 提交速率（本环境 finish()/readPixels 不阻塞），不可当渲染能力`;
-    }
-    return {
-        mode,
-        runs: samples,
-        fpsMean: wall.mean,
-        fpsStd: useGpu ? gpu.std : wall.std,
-        fps: useGpu ? gpu.mean : wall.mean,
-        fpsSource: useGpu ? "gpu-timer" : "wall-clock",
-        gpuMs: gpuMsValues.length > 0 ? benchMedian(gpuMsValues) : null,
-        plausible,
-        note,
-        warmup,
+    mode: "each" | "fence" | "gputimer" | "batch" | "none",
+    driver: ThroughputDriver,
+): Promise<OffscreenProtocolResult> {
+    const warmup = offscreenWarmupFrames();
+    const framesPerRun = offscreenFramesPerRun();
+    const runsCount = offscreenRunCount();
+    updateBenchLine(
+        `Bench: 预热 ${warmup} 帧 → ${runsCount}×${framesPerRun} 帧…（${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 · ${mode}）`,
+    );
+    return await runOffscreenProtocol({
         framesPerRun,
-        runsCount,
-    };
-}
-
-/** 结果 → 面板上的两三行文字。 */
-function formatBenchOutcome(o: BenchOutcome): string {
-    const head =
-        `Bench: ${o.fps.toFixed(1)} FPS${o.fpsSource === "gpu-timer" ? "(GPU)" : ""} ±${o.fpsStd.toFixed(1)}` +
-        ` · ${o.warmup}+${o.runsCount}×${o.framesPerRun} 帧 · ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 · ${o.mode}`;
-    const detail =
-        `\n  GPU ${o.gpuMs !== null ? `${o.gpuMs.toFixed(2)} ms` : "计时不可用"}` +
-        ` · 墙钟 ${o.fpsMean.toFixed(1)} FPS · 每批 ${o.runs.map((r) => r.fps.toFixed(0)).join(" / ")}`;
-    return head + detail + (o.plausible ? "" : `\n  ⚠ ${o.note}`);
+        numRuns: runsCount,
+        warmupFrames: warmup,
+        // `batch` 策略：计时终点取在 run 末排空**之后**（否则只量到提交速率）；
+        // `?twindow=frame` 可把排空移出窗口（诊断用），判据与 bench 逐字一致。
+        timingEndAfterDrain: mode === "batch" && resolveTimingWindowFromUrl().afterDrain,
+        tickEveryFrames: offscreenTickEvery(),
+        driver,
+        hooks: {
+            beforeFrame: () => gate.beginFrame(),
+            renderFrame: () => {
+                renderer.render(scene, camera);
+            },
+            afterFrame: () => {
+                gate.afterFrame();
+                return benchGateSample(gate);
+            },
+            endRun: async () => {
+                gate.drainAll();
+                // 把还在 GPU 队列里的计时查询等回来（发生在计时区间之外，不影响已取的点）
+                await timer.waitForPending(3000);
+            },
+            gpuMsSamples: () => timer.samples,
+            gpuMisses: () => timer.misses,
+            gpuDiag: () => timer.diagLine(),
+            stopped: () => leavingPage,
+        },
+    });
 }
 
 /**
- * ⚡ 按钮入口：**保存现场 → 切基准分辨率 → 建离屏目标 → 跑协议 → 还原现场**。
+ * 基准现场签名（跨档一致性自检用）。**三档必须完全相同**，否则读数不可横向比较：
+ *   · `res` —— 离屏 FBO 与 canvas 后备尺寸（`1600×1063`）；
+ *   · `fx`  —— 像素焦距（现在钉成 `focal_px`，与窗口尺寸无关）；
+ *   · `pose`—— 机位（默认由 `applyFluxCameraDefault()` 设为 Flux `default_view`，
+ *              但用户一旦拖拽/缩放，三档之间就会不同 ⇒ 必须暴露出来）；
+ *   · `scene`/`warmup`/`frames`/`runs` —— 场景与协议参数。
+ */
+interface BenchSignature {
+    res: string;
+    fx: number;
+    pose: [number, number, number];
+    scene: string;
+    warmup: number;
+    frames: number;
+    runs: number;
+}
+
+/**
+ * 记录本次现场并与**上一档**（`sessionStorage` 跨整页重载存活）比对，返回一行提示。
+ *
+ * 为什么需要它：三档之间是**三次独立的整页重载**，窗口尺寸 / 机位 / URL 上的协议参数都可能被改过；
+ * 只要其中一项变了，"①③一样、②更慢"这种比较就没有意义。把差异直接写在 `#hud-bench` 上，
+ * 比让人肉眼看 URL 可靠（与仓库的"臂标签自证"同一纪律：`__CH7_ARM__` 不信 URL，这里也不信记忆）。
+ */
+function checkBenchSignature(cur: BenchSignature): string {
+    const r3 = (v: number): number => Number(v.toFixed(3));
+    const norm = {
+        res: cur.res,
+        fx: r3(cur.fx),
+        pose: [r3(cur.pose[0]), r3(cur.pose[1]), r3(cur.pose[2])],
+        scene: cur.scene,
+        warmup: cur.warmup,
+        frames: cur.frames,
+        runs: cur.runs,
+    };
+    let prev: typeof norm | null = null;
+    try {
+        const raw = sessionStorage.getItem(BENCH_SIGNATURE_KEY);
+        if (raw) prev = JSON.parse(raw) as typeof norm;
+    } catch {
+        prev = null;
+    }
+    try {
+        sessionStorage.setItem(BENCH_SIGNATURE_KEY, JSON.stringify(norm));
+    } catch {
+        /* 隐私模式 / 配额不足：只是失去自检，不影响测量 */
+    }
+    if (!prev) return " · 现场签名已记录（切到下一档会自动比对）";
+    const diffs: string[] = [];
+    if (prev.res !== norm.res) diffs.push(`res ${prev.res}→${norm.res}`);
+    if (prev.fx !== norm.fx) diffs.push(`fx ${prev.fx}→${norm.fx}`);
+    if (prev.scene !== norm.scene) diffs.push(`scene ${prev.scene}→${norm.scene}`);
+    if (prev.warmup !== norm.warmup || prev.frames !== norm.frames || prev.runs !== norm.runs) {
+        diffs.push(`协议 ${prev.warmup}+${prev.runs}×${prev.frames}→${norm.warmup}+${norm.runs}×${norm.frames}`);
+    }
+    const dp = Math.max(
+        Math.abs((prev.pose[0] ?? 0) - norm.pose[0]),
+        Math.abs((prev.pose[1] ?? 0) - norm.pose[1]),
+        Math.abs((prev.pose[2] ?? 0) - norm.pose[2]),
+    );
+    if (dp > 1e-3) diffs.push(`机位差 ${dp.toFixed(3)}（是否拖拽/缩放过相机？）`);
+    return diffs.length === 0
+        ? " · 现场签名与上一档一致 ✓"
+        : `\n  ⚠ 现场与上一档不同（读数不可横向比较）：${diffs.join("；")}`;
+}
+
+/**
+ * 臂自证（回答"这一轮**真的**走了生产遍吗"）。
+ *
+ * `__CH7_ARM__` 由 `RenderProgram.publishEffectiveArm()` 按**实际创建成功的 program** 发布
+ * （`RenderProgram.ts:1786-1800`：`shCacheActive = this._shCache && this._shCacheProgram !== null`），
+ * 因此它能证明"生产遍程序存在且被使用"，而 URL 只能证明"请求了什么"。三档的期望值：
+ *   ① `arm=base`；② `arm=frag…`；③ `arm=lr…`；
+ * 且都必须 `shfreeze=0` —— 否则生产遍被冻结（`produceNow` 恒 false，`RenderProgram.ts:2950`），
+ * ②③ 测到的就变成"主 pass 只读缓存"，与本档定义不符。
+ */
+function benchArmCheck(): string {
+    const arm = (window as unknown as { __CH7_ARM__?: { arm: string; switches?: string } }).__CH7_ARM__;
+    const level = detectTierLevel();
+    if (!arm) return "\n  ⚠ 未取到 __CH7_ARM__（首帧还没渲染过？）⇒ 无法确认实际生效的臂";
+    const sw = arm.switches ?? "";
+    const problems: string[] = [];
+    if (level === 0 && arm.arm !== "base") problems.push(`期望 arm=base，实际 ${arm.arm}`);
+    if (level === 1 && !arm.arm.startsWith("frag")) problems.push(`期望 arm=frag…，实际 ${arm.arm}`);
+    if (level === 2 && !arm.arm.startsWith("lr")) problems.push(`期望 arm=lr…，实际 ${arm.arm}`);
+    if (level > 0 && /shfreeze=(?!0\b)\d+/.test(sw)) problems.push(`shfreeze≠0 ⇒ 生产遍被冻结（${sw}）`);
+    if (level > 0 && arm.arm.includes("+notx-rejected")) {
+        problems.push("notx 被运行期否决（多对象场景？）⇒ 与规范臂不同");
+    }
+    return problems.length > 0
+        ? `\n  ⚠ 臂自证不一致：${problems.join("；")}`
+        : ` · 臂自证 ✓ ${arm.arm}`;
+}
+
+/**
+ * ⚡ 按钮入口：**保存现场 → 切基准分辨率/焦距 → 建离屏目标 → 跑协议 → 还原现场**。
  * 还原放在 `finally` 里：即使中途抛错（FBO 不完整、显存不足、上下文丢失），
  * 用户回到交互时分辨率 / DPR / 焦距 / 机位 / RAF 也必须是原来的样子。
  */
@@ -1357,15 +1440,26 @@ async function runOffscreenBenchmark(): Promise<void> {
     }
     const gl = renderer.gl;
     const timer = new OffscreenGpuTimer(gl);
-    // 有 GPU 计时扩展 ⇒ `gputimer`（本环境唯一可信的口径）；没有 ⇒ `batch`（批末排空）
-    const mode: OffscreenSyncMode = timer.supported ? "gputimer" : "batch";
+    // 同步策略与 bench 走**同一条回落链**（`BenchCase.enableOffscreenTarget()`，`bench-measure.ts:484-500`）：
+    //   请求 `sync=gputimer`（缺省）→ 扩展不可用时回落 `batch`（批末排空 + 计时终点在排空之后）。
+    const decided = resolveOffscreenSyncMode(offscreenSyncMode(), timer.supported);
+    const mode = decided.mode;
+    const syncLabel = syncPolicyLabelWithNote(mode, offscreenMaxFencesInFlight(), decided.fallback);
     const gate = new NonBlockingFrameGate(
         gl,
-        3,
+        offscreenMaxFencesInFlight(),
         mode,
         { withTargetBound: <T,>(fn: () => T): T => renderer.withOffscreenTargetBound(fn) },
         timer,
     );
+    // 驱动：本页没有 `benchmode=`，`bench-shared.throughputDriver()` 会退回 `raf`（在屏口径），
+    // 所以离屏基准这里**显式**落 `msgchannel`（与 `?benchmode=offscreen-paper-match` 同口径）；
+    // `?driver=raf|timer|msgchannel` 可覆盖（与 bench 同名参数同义）。
+    const explicitDriver = benchParam("driver", "").trim();
+    const driver: ThroughputDriver =
+        explicitDriver === "raf" || explicitDriver === "timer" || explicitDriver === "msgchannel"
+            ? (explicitDriver as ThroughputDriver)
+            : "msgchannel";
 
     benchRunning = true;
     stopLoop(); // 基准期间不再有 rAF 抢帧（与 bench 的 `?noraf=1` 同效）
@@ -1378,24 +1472,70 @@ async function runOffscreenBenchmark(): Promise<void> {
     const savedW = renderer.canvas.width;
     const savedPosition = camera.position;
     const savedRotation = camera.rotation;
-    let outcome: BenchOutcome | null = null;
+    let outcome: OffscreenProtocolResult | null = null;
+    let benchFocal = BENCH_FOCAL_PX;
+    let signatureNote = "";
+    let progressTimer: number | null = null;
 
     try {
         setBenchmarkResolution(BENCH_TARGET_W, BENCH_TARGET_H);
-        // 【关键】`fx/fy` 是**像素**焦距（投影 = 2f/width）⇒ 画布变宽必须同比例放大，
-        //   否则 FOV 变小、取景与 bench（`?res=1600x1063` 且焦距按宽度缩放）不一致 ⇒ 基准不可比。
-        const scale = BENCH_TARGET_W / Math.max(1, savedW);
-        camera.data.fx = savedFx * scale;
-        camera.data.fy = savedFy * scale;
+        // ------------------------------------------------------------------------------------
+        // 【关键 3/3】焦距必须与 bench 的 `cam=flux&res=1600x1063` **同参**，不能按画布比例缩。
+        //   代码事实：
+        //     · `CameraData.setSize()` 只改投影分母、**不动 fx/fy**（`CameraData.ts:55-59`）；
+        //       `fx` 的 setter 会重建投影（同文件 66-71）；
+        //       `renderer.setSize()` 把 canvas **后备像素**尺寸喂给 `camera.data.setSize()`
+        //       （`RenderProgram.ts:1979`）⇒ fx 的单位是后备像素。
+        //     · bench 的 `cam=flux` 是 `camera.data.fx = asset.focal_px`（1159.588，**不随画布缩放**，
+        //       `bench-measure.ts:1539-1540`）；配合 `res=1600x1063` ⇒ 水平 FOV ≈ 69.2°。
+        //     · 演示页的交互视口把焦距按 `canvasW/1959` 缩放过（`applyFluxCameraDefault`）⇒
+        //       这里若再按 `1600/savedW` 缩一次会得到 fx≈947.2（FOV 80.4°）⇒ 取景更宽、像素负载更小，
+        //       与表 5.16 不可并列；而且它随窗口宽度变化（三档之间窗口一变就漂）。
+        //   ⇒ 默认把 fx/fy 钉成 `focal_px`；`?benchfocal=scale` 保留旧的按比例缩放（仅对照用）。
+        // ------------------------------------------------------------------------------------
+        const focalMode = (benchParam("benchfocal", "flux") || "flux").toLowerCase();
+        if (focalMode === "scale") {
+            benchFocal = savedFx * (BENCH_TARGET_W / Math.max(1, savedW));
+            console.info(
+                `[bench] ?benchfocal=scale ⇒ fx=${benchFocal.toFixed(2)}（按 ${BENCH_TARGET_W}/${savedW} 缩放，仅对照用）`,
+            );
+        }
+        camera.data.fx = benchFocal;
+        camera.data.fy = benchFocal;
         camera.update();
         if (!renderer.createOffscreenTarget(BENCH_TARGET_W, BENCH_TARGET_H)) {
             throw new Error("离屏渲染目标创建失败（FBO 不完整 / 显存不足），详见 console 的 [WebGLRenderer] 一行");
         }
-        outcome = await runBenchProtocol(gate, timer, mode);
+        // ---- 现场签名自检：三档必须是"同分辨率 + 同焦距 + 同机位 + 同协议参数" ----
+        signatureNote = checkBenchSignature({
+            res: `${BENCH_TARGET_W}x${BENCH_TARGET_H}`,
+            fx: benchFocal,
+            pose: [camera.position.x, camera.position.y, camera.position.z],
+            scene: benchParam("scene", "default"),
+            warmup: offscreenWarmupFrames(),
+            frames: offscreenFramesPerRun(),
+            runs: offscreenRunCount(),
+        });
+        console.info(
+            `[bench] 现场：res=${BENCH_TARGET_W}x${BENCH_TARGET_H} fx=fy=${benchFocal.toFixed(3)} ` +
+                `fovH=${((2 * Math.atan(BENCH_TARGET_W / 2 / benchFocal) * 180) / Math.PI).toFixed(2)}° ` +
+                `sync=${syncLabel} driver=${driver} tickevery=${offscreenTickEvery()} ` +
+                `${offscreenWarmupFrames()} 预热 + ${offscreenRunCount()}×${offscreenFramesPerRun()} 帧`,
+        );
+        // ---- 进度回显（协议内核没有逐批回调；用 GPU 计时样本数当"已画帧数"的活体指示）----
+        const totalFrames = offscreenWarmupFrames() + offscreenRunCount() * offscreenFramesPerRun();
+        progressTimer = window.setInterval(() => {
+            updateBenchLine(
+                `Bench: 跑协议中… 已出样本 ${timer.samples.length}/${totalFrames}` +
+                    `（${offscreenWarmupFrames()} 预热 + ${offscreenRunCount()}×${offscreenFramesPerRun()} 帧 · ${mode}）`,
+            );
+        }, 500);
+        outcome = await runBenchProtocol(gate, timer, mode, driver);
     } catch (err) {
         console.error("[bench] 离屏基准失败", err);
         updateBenchLine(`Bench: 失败 — ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+        if (progressTimer !== null) window.clearInterval(progressTimer);
         // ---- 还原现场（顺序：离屏目标 → 焦距/机位 → 自动缩放 → DPR 策略 → RAF）----
         renderer.disposeOffscreenTarget();
         camera.data.fx = savedFx;
@@ -1408,15 +1548,18 @@ async function runOffscreenBenchmark(): Promise<void> {
         benchRunning = false;
         hudBenchBtn.disabled = false;
         refreshTierButtons();
+        refreshArmLine(); // 首帧后 `__CH7_ARM__` 才有值，这里顺手刷一次臂标签
         startLoop();
     }
 
     if (outcome) {
-        const text = formatBenchOutcome(outcome);
+        const text = formatBenchOutcome(outcome, syncLabel, signatureNote + benchArmCheck());
         updateBenchLine(text);
         hudBenchLine.title =
-            `口径：${outcome.fpsSource}（${outcome.mode}）；${outcome.warmup} 帧预热 + ` +
-            `${outcome.runsCount} 批 × ${outcome.framesPerRun} 帧；目标 ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 FBO`;
+            `同步策略：${syncLabel}；口径：${outcome.fpsSource}；驱动：${driver}（每 ${outcome.tickEvery} 帧让出一次）；` +
+            `${outcome.warmupFrames} 帧预热 + ${outcome.runs.length} 批 × ${outcome.framesPerRun} 帧；` +
+            `目标 ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 FBO；fx=fy=${benchFocal.toFixed(3)}；` +
+            `GPU 计时样本 ${outcome.gpuSamples}（丢弃 ${outcome.gpuMisses}）；${outcome.gpuDiag}`;
         console.info(`[bench] ${text.replace(/\n\s*/g, " ")}`);
         console.table(
             outcome.runs.map((r, i) => ({
@@ -1424,14 +1567,16 @@ async function runOffscreenBenchmark(): Promise<void> {
                 frames: r.frames,
                 "wall ms": r.elapsedMs.toFixed(1),
                 "wall FPS": r.fps.toFixed(1),
-                "GPU ms": r.gpuMs !== null ? r.gpuMs.toFixed(2) : "-",
+                "GPU ms": r.gpuMsMedian !== undefined ? r.gpuMsMedian.toFixed(3) : "-",
+                "GPU FPS": r.gpuFps !== undefined ? r.gpuFps.toFixed(1) : "-",
+                "GPU n": r.gpuSamples,
             })),
         );
-        const arm = (window as unknown as { __CH7_ARM__?: { arm: string } }).__CH7_ARM__;
-        const level = detectTierLevel();
         console.info(
-            `[bench] 臂=${arm?.arm ?? "?"} · level=${level}（${TIER_NAMES[level]}）` +
-                ` · 三档对比请分别点 ①②③ 后各跑一次（同机同场景；注意热降频，隔几秒再跑第二档）`,
+            `[bench] gpu_diag: ${outcome.gpuDiag}` +
+                `\n[bench] 三档对比请分别点 ①②③ 后各跑一次（同机同场景；注意热降频，隔几秒再跑第二档）。` +
+                `①③ 相近、② 偏慢在桌面 dGPU 上是**已知结果**（docs/thesis/ch7_desktop_investigation_status.md §30：` +
+                `BASE 471.1 vs FRAG_FULL 368.2；移动端才是 base 58.9 → frag 74.2 → +notx/nocolortx 86 → +lr 98.1）。`,
         );
     }
 }

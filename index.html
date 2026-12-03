@@ -177,12 +177,22 @@
             // 必须在**任何模块脚本之前**写入 URL：加载器与渲染器都在初始化时读 location.search，
             // 若在模块里再 history.replaceState 已经太晚（loader 读不到 lr=1 会报"低秩载荷缺失"并作废本轮数据）。
             //
-            //   level=0  Baseline Vert    —— 不注入任何臂参数（顶点着色器逐点算 SH，历史基线臂）
-            //   level=1  Expand Ablation  —— shcache=frag&lr=0&notx=1&nocolortx=1（片元生产遍 + **全 SH 展开**）
+            //   level=0  Baseline Vert    —— 不注入任何臂参数（顶点着色器逐点算 SH，历史基线臂 `base`）
+            //   level=1  Expand Ablation  —— shcache=frag&notx=1&nocolortx=1（片元生产遍 + **全 SH 展开**）
             //   level=2  Ours (LR-7)      —— shcache=frag&lr=1&notx=1&nocolortx=1（片元生产遍 + 低秩 rank=7）
             //
-            // 三档的臂名与 `docs/thesis/ch7_stage2_o1.md` §2 的臂表逐字对应：
-            //   `base` / `frag+notx+nocolortx` / `lr+notx+nocolortx`（后者正是论文报数的那条臂，等价 `?arm=full`）。
+            // [2026-12-03 校准] 三档的参数串与仓库里的**规范臂串逐字一致**，不再自创写法：
+            //   · level=0 = `base`（`docs/thesis/ch7_stage2_o1.md` §2 第 1 行：不传任何开关）
+            //   · level=1 = `frag+notx+nocolortx`（同表第 4 行 `&shcache=frag&notx=1&nocolortx=1`；
+            //               `tools/ch7/ch7_color_gate.ps1` 的 `fragboth` 逐字相同）
+            //   · level=2 = `lr+notx+nocolortx` = 论文报数臂 FINAL（同表第 6 行、`ch7_color_gate.ps1` 的 `lrboth`、
+            //               `tools/ch7/ch7_c_links_final.py:23`、
+            //               `docs/thesis/ch7_offscreen_batch_20261008.md` §7 全部写作
+            //               `&shcache=frag&lr=1&notx=1&nocolortx=1`）
+            //   ⚠ level=1 **不写 `lr=0`**：`LR_ENABLED` 的判据是 `=== "1"`（`RenderProgram.ts:167`），
+            //     `lr=0` 与"不写"完全等价，但会让链接无法与规范臂串逐字对拷（本轮修正点之一）。
+            //   `notx=1` 是规范臂的组成部分（不是可选加速）：它带运行期自证"单对象"
+            //   （`RenderProgram.ts:1774-1784`；多对象会被判 `+notx-rejected` 并作废该轮）。
             // 档位之间**只差 lr 一个开关**（1 档 → 2 档），1 档相对 0 档则换了整条 SH 求值路径（顶点 → 片元生产遍）。
             //
             // [2026-12-03] 缺省（URL 里没有任何臂选择器）**改为 level=2**：演示页首屏就是论文报数的那条臂。
@@ -216,7 +226,11 @@
                             u.searchParams.delete("lr");
                         } else {
                             u.searchParams.set("shcache", "frag");
-                            u.searchParams.set("lr", lv === 2 ? "1" : "0");
+                            // [2026-12-03 校准] level=2 才写 `lr=1`；level=1（全 SH 展开消融）**不写 `lr`**
+                            //   —— 规范臂串 `&shcache=frag&notx=1&nocolortx=1` 里没有 `lr`，
+                            //   而 `lr=0` 与"不写"在 `RenderProgram` 里完全等价（判据是 `=== "1"`）。
+                            if (lv === 2) u.searchParams.set("lr", "1");
+                            else u.searchParams.delete("lr");
                             u.searchParams.set("notx", "1");
                             u.searchParams.set("nocolortx", "1");
                         }
