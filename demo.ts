@@ -29,8 +29,12 @@ const progressContainer = document.getElementById("progress-container") as HTMLD
 const fpsCounter = document.getElementById("fps-counter") as HTMLDivElement;
 // [HUD 2026-12-03] 四指标面板。数值全部实时计算，无硬编码：
 //   · Model ← PLYLoader 发布的 `window.__LAST_LOAD_STATS__.sizeBytes`（真实读入字节数）+ 真实点数 N
-//   · Prep  ← 同上的 `downloadMs` / `decodeMs` + 首帧纹理创建/上传耗时（见 primeFirstFrame）
-//   · VRAM  ← 渲染器**实际分配**的每张纹理 `texWidth × texHeight × 每纹素字节`（见 estimateVram）
+//   · Prep  ← **本地首帧准备时间**（论文正文口径）= `decodeMs` + 首帧纹理创建/上传（见 primeFirstFrame）；
+//            网络下载 `downloadMs` **单列为 Net**，绝不计入 Prep —— 它只反映当时的网速抖动，
+//            混进来会把 Ours 与 Baseline 的 decode 差距（87 ms vs 247 ms）淹掉。
+//   · VRAM  ← 渲染器**实际分配**的每张纹理 `texWidth × texHeight × 每纹素字节`（见 estimateVram），
+//            并同时给出两个口径：「逐点属性纹理 B/pt」（= 属性 + SH/rank，与论文表 4.7/5.5 的
+//            64 vs 128 B/点 减半对齐）与「含缓存/索引总计 B/pt」（= 全部常驻纹理，与表 5.6 的 -41% 对齐）。
 //   · FPS   ← 30 帧滑动窗口平均（见 updateHUD）
 const hudPanel = document.getElementById("hud-panel") as HTMLDivElement;
 const hudModelSize = document.getElementById("hud-model-size") as HTMLDivElement;
@@ -75,17 +79,29 @@ let prevViewProj: Float32Array | null = null;
 // ---- [HUD 2026-12-03] 面板状态（全部由 updateModelInfo / updateHUD 实时写入）----
 /** 本轮实际读入的 PLY/QPLY 字节数（来自 `window.__LAST_LOAD_STATS__.sizeBytes`）。 */
 let modelSizeBytes = 0;
-/** Prep 三段真实耗时（ms）：读取 → 解码（含 45 维展开）→ 首帧纹理创建与上传。 */
+/** 本轮真实耗时的三段（ms）：**网络/读盘** → 解码（含 45 维展开）→ 首帧纹理创建与上传。 */
 let prepLoadMs = 0;
 let prepDecodeMs = 0;
 /** 首帧（建 RenderData + 创建/上传所有纹理 + 编译 program）耗时；-1 = 还没跑过。 */
 let prepUploadMs = -1;
-/** 本轮"开始读取 → 纹理上传完毕可渲染"的总耗时（= 三段之和）。 */
+/**
+ * 论文口径的 **Prep = decode + upload**（本地首帧准备时间，**不含** load）。
+ * `load` 受网速抖动支配（同一份资产 5510 ms 与 900 ms 都可能），把它加进来会让两档对比失真；
+ * 所以它单列为 `Net`，只作背景信息。
+ */
 let prepTimeMs = 0;
 /** 显存明细：按渲染器**实际分配**的每张纹理逐项累加（见 estimateVram）。 */
 let vramTotalBytes = 0;
 let vramPerPoint = 0;
 let vramComposition = "";
+/** 「逐点属性纹理」口径（= 属性纹理 + SH/rank 纹理），论文表 4.7/5.5 的 64 vs 128 B/点 就是它。 */
+let vramAttrPerPoint = 0;
+/** 同一份点数换成**另一条**路径时的同口径值（用于算 `[-50%]` 这种逐点属性降幅）。 */
+let vramOtherAttrPerPoint = 0;
+/** 当前路径是否走低秩（决定 tooltip 里属性纹理是 rank 还是 3 张全 SH）。 */
+let vramLowRankActive = false;
+/** 当前路径是否带 RGBA16F 颜色缓存（决定总计口径写「含缓存/索引」还是「含索引」）。 */
+let vramCacheActive = false;
 let vramCounterfactualBytes = 0;
 let vramCounterfactualLabel = "";
 /** 最近 FPS_WINDOW_SIZE 帧的帧间隔（ms）⇒ 平滑后的 FPS，避免瞬时抖动。 */
@@ -213,10 +229,20 @@ interface VramReport {
     parts: VramPart[];
     totalBytes: number;
     perPoint: number;
+    /**
+     * **逐点属性纹理**口径 = 属性纹理（位置/缩放/旋转/不透明度）+ SH 或低秩 rank 纹理。
+     * 论文表 4.7/5.5 的「64 vs 128 B/点（减半）」报的就是这个数，**不含**下标表与颜色缓存。
+     */
+    attrBytes: number;
+    attrPerPoint: number;
     /** 同一份点数换成**另一条**路径的占用（用于"显存减半"对照；算式与上表同源）。 */
     otherBytes: number;
+    otherAttrBytes: number;
+    otherAttrPerPoint: number;
     otherLabel: string;
     lowRank: boolean;
+    /** 当前路径是否带 RGBA16F 颜色缓存（决定总计口径写「含缓存/索引」还是「含索引」）。 */
+    cacheActive: boolean;
 }
 
 /**
@@ -233,8 +259,13 @@ interface VramReport {
  *                                          （纹素 0 = rank 系数、纹素 1 = DC 的 3 个 half）
  *   · 颜色缓存   `RenderProgram.ts:2887`    `2048 × ⌈N/2048⌉`  RGBA16F   ⇒ 8 B/texel = 8 B/点（仅 shcache=frag）
  *
- * ⇒ Baseline **136 B/点**（32 + 8 + 96）；Ours **80 B/点**（32 + 8 + 32 + 8 缓存）。
- * 两张下标表与颜色缓存都是**真实常驻纹理**，所以一并计入（只报"32+32"会把 Ours 的缓存藏掉）。
+ * ⇒ **两个口径，各对各的论文表**（HUD 同时显示，避免"减半"与"-41%"互相打架）：
+ *   ① **逐点属性纹理**（表 4.7/5.5：64 vs 128 B/点，减半）
+ *        Baseline = 属性 32 + 全 SH 96 = **128 B/点**；Ours = 属性 32 + rank 32 = **64 B/点**。
+ *        —— 只数"每点自己那份属性"，不含两张下标表与颜色缓存。
+ *   ② **GPU 总常驻纹理**（表 5.6：-41%）
+ *        Baseline = 32 + 8(下标) + 96 = **136 B/点**；Ours = 32 + 8 + 32 + 8(缓存) = **80 B/点**。
+ *        —— 下标表与颜色缓存都是**真实常驻纹理**，所以一并计入（只报"32+32"会把 Ours 的缓存藏掉）。
  */
 function estimateVram(): VramReport {
     const n = getSplatVertexCount();
@@ -258,31 +289,43 @@ function estimateVram(): VramReport {
     const push = (name: string, bytes: number): void => {
         parts.push({ name, bytes, perPoint: n > 0 ? bytes / n : 0 });
     };
-    push("attr", attrW * attrH * 16);
+    const attrTexBytes = attrW * attrH * 16;
+    const colorTexBytes =
+        lowRankActive && lowRank ? lowRank.width * lowRank.height * 16 : sh ? 3 * sh.width * sh.height * 16 : 0;
+    push("attr", attrTexBytes);
     push("idx", idxW * idxH * 4 + cIdxW * cIdxH * 4);
     if (lowRankActive && lowRank) {
-        push("rank", lowRank.width * lowRank.height * 16);
+        push("rank", colorTexBytes);
     } else if (sh) {
-        push("sh", 3 * sh.width * sh.height * 16);
+        push("sh", colorTexBytes);
     }
     if (cacheActive) push("cache", cacheBytes);
 
     const totalBytes = parts.reduce((a, p) => a + p.bytes, 0);
+    /** 逐点属性纹理 = 属性 + 颜色系数（SH 或 rank），**不含**下标表与颜色缓存。 */
+    const attrBytes = attrTexBytes + colorTexBytes;
 
     // ---- 对照：同一份点数换成另一条路径（同一套算式 ⇒ 两边口径一致）----
-    const baseBytes = attrW * attrH * 16 + idxW * idxH * 4 + cIdxW * cIdxH * 4;
+    const baseBytes = attrTexBytes + idxW * idxH * 4 + cIdxW * cIdxH * 4;
     const shTexBytes = 3 * 2048 * Math.ceil((2 * n) / 2048) * 16;
     const rankTexBytes = 2048 * Math.ceil((2 * n) / 2048) * 16;
     const otherBytes = lowRankActive ? baseBytes + shTexBytes : baseBytes + rankTexBytes + cacheBytes;
+    /** 对照路径的逐点属性纹理：低秩 ⇒ 全 SH（96）；全 SH ⇒ 低秩 rank（32）。 */
+    const otherAttrBytes = attrTexBytes + (lowRankActive ? shTexBytes : rankTexBytes);
 
     return {
         vertexCount: n,
         parts,
         totalBytes,
         perPoint: n > 0 ? totalBytes / n : 0,
+        attrBytes,
+        attrPerPoint: n > 0 ? attrBytes / n : 0,
         otherBytes,
+        otherAttrBytes,
+        otherAttrPerPoint: n > 0 ? otherAttrBytes / n : 0,
         otherLabel: lowRankActive ? "全 SH (Baseline)" : "Ours (LR-7)",
         lowRank: lowRankActive,
+        cacheActive,
     };
 }
 
@@ -295,7 +338,12 @@ function formatCount(n: number): string {
 
 /**
  * [HUD 2026-12-03] 渲染 VRAM 行（由 `updateModelInfo` 调用；臂标签发布后也会再刷一次）。
- * 主行 = 当前路径的真实占用 + 每点字节构成；次行 = 同一份点数换成另一条路径的对照。
+ *
+ * 主行**同时给出两个口径**，各自对齐一张论文表（见 `estimateVram` 的注释）：
+ *   `VRAM: 21.9 MB (属性 64 B/pt [-50%] · 含缓存/索引总计 80 B/pt)`
+ *      · 「属性」= 逐点属性纹理（属性 + SH/rank）⇒ 表 4.7/5.5 的 64 vs 128 B/点（减半）；
+ *      · 「总计」= GPU 总常驻纹理（再含两张下标表与颜色缓存）⇒ 表 5.6 的 -41%。
+ * 次行 = 同一份点数换成另一条路径的对照（灰字）。
  */
 function renderVramLine(): void {
     if (vramTotalBytes <= 0) {
@@ -304,10 +352,22 @@ function renderVramLine(): void {
         return;
     }
     const mb = vramTotalBytes / 1e6;
-    hudVram.textContent = `VRAM: ${mb.toFixed(1)} MB (${vramPerPoint.toFixed(0)} B/pt = ${vramComposition})`;
+    // 逐点属性降幅（相对另一条路径）：Ours 64 vs Baseline 128 ⇒ -50%；反过来是 +100%（同一事实的两面）
+    const attrRatio = vramOtherAttrPerPoint > 0 ? vramAttrPerPoint / vramOtherAttrPerPoint - 1 : 0;
+    const attrDelta =
+        vramOtherAttrPerPoint > 0 ? ` [${attrRatio >= 0 ? "+" : ""}${(attrRatio * 100).toFixed(0)}%]` : "";
+    // 颜色缓存是 Ours 独有的真实常驻纹理 ⇒ 总计口径按实际构成写，不硬套"含缓存"
+    const totalLabel = vramCacheActive ? "含缓存/索引总计" : "含索引总计";
+    hudVram.textContent =
+        `VRAM: ${mb.toFixed(1)} MB (属性 ${vramAttrPerPoint.toFixed(0)} B/pt${attrDelta}` +
+        ` · ${totalLabel} ${vramPerPoint.toFixed(0)} B/pt)`;
     hudVram.title =
-        `逻辑纹理显存 ${vramTotalBytes.toLocaleString()} B ÷ ${getSplatVertexCount().toLocaleString()} 点 ` +
-        `= ${vramPerPoint.toFixed(1)} B/点（按渲染器实际分配的 texWidth×texHeight 逐张累加）`;
+        `【逐点属性纹理】属性纹理 32 B/pt + ${vramLowRankActive ? "低秩 rank 纹理 32 B/pt" : "3 张全 SH 纹理 96 B/pt"}` +
+        ` = ${vramAttrPerPoint.toFixed(1)} B/点（论文表 4.7/5.5 口径，不含下标表与颜色缓存）。\n` +
+        `【GPU 总常驻纹理】再计入两张下标表 8 B/pt${vramCacheActive ? " 与 RGBA16F 颜色缓存 8 B/pt" : ""}` +
+        ` = ${vramPerPoint.toFixed(1)} B/点（表 5.6 口径）。\n` +
+        `按渲染器实际分配的 texWidth×texHeight 逐张累加：${vramTotalBytes.toLocaleString()} B ÷ ` +
+        `${getSplatVertexCount().toLocaleString()} 点；构成 ${vramComposition}。`;
     if (vramCounterfactualBytes > 0) {
         const delta = (vramCounterfactualBytes / vramTotalBytes - 1) * 100;
         hudVramCmp.textContent =
@@ -327,6 +387,10 @@ function refreshVram(): VramReport {
     vramTotalBytes = vram.totalBytes;
     vramPerPoint = vram.perPoint;
     vramComposition = vram.parts.map((p) => `${p.name}${p.perPoint.toFixed(0)}`).join("+");
+    vramAttrPerPoint = vram.attrPerPoint;
+    vramOtherAttrPerPoint = vram.otherAttrPerPoint;
+    vramLowRankActive = vram.lowRank;
+    vramCacheActive = vram.cacheActive;
     vramCounterfactualBytes = vram.otherBytes;
     vramCounterfactualLabel = vram.otherLabel;
     renderVramLine();
@@ -347,31 +411,38 @@ function updateModelInfo(): void {
         prepLoadMs = stats.downloadMs;
         prepDecodeMs = stats.decodeMs;
     }
-    // Prep 总时长 = 读取 + 解码（含 45 维展开）+ 首帧纹理创建/上传；后两段正是两档差距所在。
-    prepTimeMs = (stats ? stats.prepMs : 0) + Math.max(0, prepUploadMs);
+    // 【口径】Prep = decode + upload（**本地首帧准备时间**，论文正文口径）；
+    //   load 受网速抖动支配，单列为 Net，绝不加进 Prep —— 否则 5510 ms 的偶发拉取会把
+    //   "Ours decode 87 ms vs Baseline 247 ms" 这条真正的差距淹掉。
+    prepTimeMs = (stats ? stats.decodeMs : 0) + Math.max(0, prepUploadMs);
 
     const sizeText = stats ? `${(modelSizeBytes / 1e6).toFixed(2)} MB` : "-- MB";
     hudModelSize.textContent = `Model: ${sizeText} · ${formatCount(vertexCount)} pts`;
     hudPrepTime.textContent = stats
-        ? `Prep: ${prepTimeMs.toFixed(0)} ms (load ${prepLoadMs.toFixed(0)} + decode ${prepDecodeMs.toFixed(0)}` +
-          ` + upload ${prepUploadMs >= 0 ? prepUploadMs.toFixed(0) : "--"})`
+        ? `Prep: ${prepTimeMs.toFixed(0)} ms (decode ${prepDecodeMs.toFixed(0)} + upload ` +
+          `${prepUploadMs >= 0 ? prepUploadMs.toFixed(0) : "--"}) · Net: ${prepLoadMs.toFixed(0)} ms`
         : "Prep: -- ms";
     hudPrepTime.title =
-        "load = 下载/读文件 → 内存缓冲；decode = 缓冲 → Splat 数据就绪（含低秩系数 C@B 展开成 45 维）；" +
-        "upload = 首帧建 RenderData + 创建/上传全部纹理 + 编译 program 的墙钟耗时。";
+        "Prep = 本地首帧准备时间（decode + upload），与论文正文的 Prep 同口径：" +
+        "decode = 缓冲 → Splat 数据就绪（含低秩系数 C@B 展开成 45 维）；" +
+        "upload = 首帧建 RenderData + 创建/上传全部纹理 + 编译 program 的墙钟耗时。\n" +
+        "Net = 下载/读文件 → 内存缓冲，只反映当时的网速/磁盘，**不计入 Prep**（切档对比时请忽略它）。";
 
     const vram = refreshVram();
 
     hudPanel.classList.add("visible");
     console.info(
         `[HUD] size=${(modelSizeBytes / 1e6).toFixed(2)} MB, splats=${vertexCount}, ` +
-            `prep=${prepTimeMs.toFixed(0)} ms (load ${prepLoadMs.toFixed(0)} + decode ${prepDecodeMs.toFixed(0)} + ` +
+            `prep=${prepTimeMs.toFixed(0)} ms (decode ${prepDecodeMs.toFixed(0)} + ` +
             `upload ${prepUploadMs >= 0 ? prepUploadMs.toFixed(0) : "-"}), ` +
+            `net=${prepLoadMs.toFixed(0)} ms, ` +
             `vram=${(vramTotalBytes / 1e6).toFixed(2)} MB = ` +
             vram.parts
                 .map((p) => `${p.name} ${(p.bytes / 1e6).toFixed(2)}MB(${p.perPoint.toFixed(0)}B/pt)`)
                 .join(" + ") +
-            ` ⇒ ${vramPerPoint.toFixed(0)} B/pt；对照 ${vram.otherLabel} ${(vram.otherBytes / 1e6).toFixed(2)} MB`,
+            ` ⇒ 属性 ${vram.attrPerPoint.toFixed(0)} B/pt、含缓存/索引总计 ${vramPerPoint.toFixed(0)} B/pt；` +
+            `对照 ${vram.otherLabel} ${(vram.otherBytes / 1e6).toFixed(2)} MB ` +
+            `(属性 ${vram.otherAttrPerPoint.toFixed(0)} B/pt)`,
     );
 }
 
@@ -1164,10 +1235,11 @@ function navigateWithTeardown(url: string, replace = false): void {
  *
  *   ① Baseline    `tier=base`  **不注入任何臂参数** ⇒ 顶点着色器逐点求 SH（历史基线臂 `base`）；
  *                              加载期在 CPU 侧把低秩系数 `C@B` 展开成 45 维，上传 3 张全 SH 纹理
- *                              （96 B/点）⇒ Prep 更长、显存 136 B/点。
+ *                              （96 B/点）⇒ decode 更慢、逐点属性纹理 128 B/点（含索引总计 136）。
  *   ② Ours (LR-7) `tier=ours`  `shcache=frag&lr=1&notx=1&nocolortx=1` ⇒ 片元生产遍 + 低秩 rank=7；
  *                              零展开直传（rank 纹理 32 B/点 + RGBA16F 颜色缓存 8 B/点）
- *                              ⇒ Prep 更短、显存 80 B/点。这就是论文报数臂 FINAL。
+ *                              ⇒ decode 更快、逐点属性纹理 64 B/点（-50%），含缓存/索引总计 80 B/点（-41%）。
+ *                              这就是论文报数臂 FINAL。
  *
  * 中间消融态 `Expand`（`frag+notx+nocolortx`，片元生产遍 + 全 SH 展开）**已从演示页移除**：
  * 本页只做论文的最终对比；消融阶梯仍在 bench 的臂表与报告里（同一张表的第 4 行），

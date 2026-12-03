@@ -291,8 +291,12 @@
         <div id="fps-counter">FPS: 0</div>
 
         <!-- [HUD 2026-12-03] 四指标面板：数值全部由 demo.ts 实时计算（无硬编码）。
-             Model = 真实读入字节数 + 真实点数 N；Prep = 读取 + 解码/展开 + 纹理创建上传；
-             VRAM  = 按渲染器**实际分配**的 texWidth×texHeight 逐纹理累加；FPS = 在屏滑动窗口。 -->
+             Model = 真实读入字节数 + 真实点数 N；
+             Prep  = **本地首帧准备时间**（decode + upload，论文正文口径），网络下载单列为 Net 不计入；
+             VRAM  = 按渲染器**实际分配**的 texWidth×texHeight 逐纹理累加，同时报两个口径
+                     （「属性 B/pt」= 逐点属性纹理，对齐表 4.7/5.5 的 64 vs 128 减半；
+                       「含缓存/索引总计 B/pt」= GPU 总常驻纹理，对齐表 5.6 的 -41%）；
+             FPS   = 在屏滑动窗口。 -->
         <div id="hud-panel" class="visible">
             <div id="hud-model-size">Model: -- MB</div>
             <div id="hud-prep-time">Prep: -- ms</div>
