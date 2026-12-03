@@ -191,5 +191,5 @@ tools/ch7/*
 tools/eval/*
 !tools/eval/fetch_reduced3dgs_assets.py
 
-# 第7章对比方法资产清单（含内部口径，不入公开仓库）
+# Chapter-7 bench asset notes (internal wording, not published)
 docs/BENCH_ASSETS.md
