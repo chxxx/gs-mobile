@@ -104,42 +104,67 @@
             #hud-fps-detail {
                 color: #0f0;
             }
-            /* [HUD 2026-12-03] 面板内的交互行（低秩开关按钮）。
-               整块面板是 pointer-events:none（不挡画布拖拽/滚轮），只有这一行放开。 */
+            /* [HUD 2026-12-03] 面板内的交互行（三档质量按钮 + ⚡ 离屏吞吐按钮）。
+               整块面板是 pointer-events:none（不挡画布拖拽/滚轮），只有这一行放开。
+               窄屏（手机竖屏）上四个按钮会换行，故 flex-wrap。 */
             #hud-controls {
                 margin-top: 6px;
                 display: flex;
+                flex-wrap: wrap;
                 align-items: center;
-                gap: 8px;
+                gap: 6px;
                 pointer-events: auto;
             }
-            #hud-lr-toggle {
+            .tier-btn {
                 font: inherit;
                 color: #fff;
                 background: #1f2937;
                 border: 1px solid #4b5563;
                 border-radius: 4px;
-                padding: 2px 10px;
+                padding: 2px 8px;
                 cursor: pointer;
+                white-space: nowrap;
             }
-            #hud-lr-toggle:hover:not(:disabled) {
+            .tier-btn:hover:not(:disabled) {
                 background: #374151;
             }
-            #hud-lr-toggle.on {
+            /* 当前档：绿色高亮；它同时是 disabled（再点一次只是重载同一份配置，没有意义） */
+            .tier-btn.active {
                 background: #065f46;
                 border-color: #10b981;
             }
-            #hud-lr-toggle.off {
-                background: #7f1d1d;
-                border-color: #ef4444;
-            }
-            #hud-lr-toggle:disabled {
-                opacity: 0.5;
+            .tier-btn:disabled {
                 cursor: not-allowed;
+                opacity: 0.5;
             }
-            #hud-lr-hint {
-                color: #9ca3af;
-                font-size: 11px;
+            .tier-btn.active:disabled {
+                opacity: 1;
+            }
+            #hud-bench-btn {
+                font: inherit;
+                color: #fff;
+                background: #1e3a8a;
+                border: 1px solid #3b82f6;
+                border-radius: 4px;
+                padding: 2px 10px;
+                cursor: pointer;
+                white-space: nowrap;
+            }
+            #hud-bench-btn:hover:not(:disabled) {
+                background: #1d4ed8;
+            }
+            #hud-bench-btn:disabled {
+                cursor: progress;
+                opacity: 0.5;
+            }
+            /* 当前生效的臂（与 `__CH7_ARM__` 同源），蓝字便于和"档位按钮"对照 */
+            #hud-arm {
+                color: #93c5fd;
+            }
+            /* 离屏吞吐结果：琥珀色，多行（每批明细 + 口径警告），故 pre-wrap */
+            #hud-bench {
+                color: #fbbf24;
+                white-space: pre-wrap;
             }
             canvas {
                 width: 100vw;
@@ -148,35 +173,78 @@
             }
         </style>
         <script>
-            // [2026-10-13] gh-pages 演示页默认使用"本方法部署臂"。
-            //   必须在**任何模块脚本之前**写入 URL：加载器与渲染器都在初始化时读 location.search，
-            //   若在模块里再 history.replaceState 已经太晚（loader 读不到 lr=1 会报"低秩载荷缺失"并作废本轮数据）。
-            //   默认 shcache=frag&lr=1&nocolortx=1；?arm=full 追加 notx=1（单对象场景才可用，多对象会被渲染器判定作废）；
-            //   ?arm=base 关闭全部；URL 里已显式给出**臂选择器**（shcache / notx / nocolortx）时不覆盖。
+            // ============================ 三级质量档（论文 §5.4.4「管线开关阶梯」）============================
+            // 必须在**任何模块脚本之前**写入 URL：加载器与渲染器都在初始化时读 location.search，
+            // 若在模块里再 history.replaceState 已经太晚（loader 读不到 lr=1 会报"低秩载荷缺失"并作废本轮数据）。
             //
-            //   [2026-12-03] **`lr` 不再算"臂选择器"，只算臂内开关**。原因（实测症状：画面发灰）：
+            //   level=0  Baseline Vert    —— 不注入任何臂参数（顶点着色器逐点算 SH，历史基线臂）
+            //   level=1  Expand Ablation  —— shcache=frag&lr=0&notx=1&nocolortx=1（片元生产遍 + **全 SH 展开**）
+            //   level=2  Ours (LR-7)      —— shcache=frag&lr=1&notx=1&nocolortx=1（片元生产遍 + 低秩 rank=7）
+            //
+            // 三档的臂名与 `docs/thesis/ch7_stage2_o1.md` §2 的臂表逐字对应：
+            //   `base` / `frag+notx+nocolortx` / `lr+notx+nocolortx`（后者正是论文报数的那条臂，等价 `?arm=full`）。
+            // 档位之间**只差 lr 一个开关**（1 档 → 2 档），1 档相对 0 档则换了整条 SH 求值路径（顶点 → 片元生产遍）。
+            //
+            // [2026-12-03] 缺省（URL 里没有任何臂选择器）**改为 level=2**：演示页首屏就是论文报数的那条臂。
+            //   想复现旧的"无 notx 部署臂"：显式写 `?shcache=frag&lr=1&nocolortx=1`
+            //   （显式给出臂选择器时本脚本一律不覆盖 ⇒ 历史 A/B 链接逐字保留）。
+            //   `?arm=base` / `?arm=off` 仍等价 level=0；`?arm=deploy` / `?arm=full` 仍等价 level=2。
+            //
+            // 另外：**`lr` 不算"臂选择器"，只算臂内开关**。原因（实测症状：画面发灰）：
             //   低秩的 rank 纹理与共享基 UBO **只在 `shcache=frag` 的片元生产遍里**上传/绑定
-            //   （`RenderProgram.ts:3207-3259`），主 pass 自己不绑 ⇒
-            //     · `?scene=truck&lr=1`（原来会跳过全部注入）⇒ 没有生产遍 ⇒ 主 pass 采不到 a_j
-            //       ⇒ 只剩 DC 项 ⇒ **画面发灰**（且 `__CH7_ARM__.arm` 会标成 `base`，因为臂标签只在
-            //       `shcache=frag` 分支里才写 `lr`）。这不是"另一条臂"，是无效组合。
-            //     · `?lr=0` ⇒ 部署臂 + 全 SH（136 B/点）⇒ 与部署臂**唯一变量**不同的对照，正是 A/B 想要的。
+            //   （`RenderProgram.ts:3207-3259`），主 pass 自己不绑 ⇒ `?scene=truck&lr=1`（没有生产遍）
+            //   ⇒ 主 pass 采不到 a_j ⇒ 只剩 DC 项 ⇒ 画面发灰（且 `__CH7_ARM__.arm` 会标成 `base`）。
+            //   所以本脚本总是把 `lr` 与 `shcache=frag` 一起写（或一起清掉）。
             (function () {
                 try {
                     var q = new URLSearchParams(location.search);
                     var armKeys = ["shcache", "notx", "nocolortx"];
-                    var has = armKeys.some(function (k) {
-                        return q.has(k);
-                    });
-                    var arm = (q.get("arm") || "deploy").toLowerCase();
-                    if (has || arm === "base" || arm === "off") return;
                     var u = new URL(location.href);
-                    u.searchParams.set("shcache", "frag");
-                    // 显式给的 `lr`（0 或 1）一律尊重：`?lr=0` = 部署臂关低秩，`?lr=1` = 默认
-                    if (!q.has("lr")) u.searchParams.set("lr", "1");
-                    u.searchParams.set("nocolortx", "1");
-                    if (arm === "full") u.searchParams.set("notx", "1");
-                    history.replaceState(null, "", u.toString());
+                    /** 清掉所有臂参数（含 `arm=` 别名）——三档都会先清再加，避免新旧参数混着生效。 */
+                    var clearArm = function () {
+                        armKeys.forEach(function (k) {
+                            u.searchParams.delete(k);
+                        });
+                        u.searchParams.delete("arm");
+                    };
+                    /** 按档位写 URL（`level` 由调用方保证已设）。 */
+                    var applyLevel = function (lv) {
+                        clearArm();
+                        if (lv === 0) {
+                            // 基线臂没有低秩路径：连 `lr` 也清掉（留着 `lr=0` 虽等价，但会让
+                            // `__CH7_ARM__.switches` 出现一个不属于该臂的开关，报告核对时会误导）。
+                            u.searchParams.delete("lr");
+                        } else {
+                            u.searchParams.set("shcache", "frag");
+                            u.searchParams.set("lr", lv === 2 ? "1" : "0");
+                            u.searchParams.set("notx", "1");
+                            u.searchParams.set("nocolortx", "1");
+                        }
+                        u.searchParams.set("level", String(lv));
+                        history.replaceState(null, "", u.toString());
+                    };
+                    // ① 显式 `level` ⇒ 它是唯一权威（HUD 上的三档按钮点击走的就是这条路径）
+                    if (q.has("level")) {
+                        var lv = parseInt(q.get("level"), 10);
+                        applyLevel(lv === 0 ? 0 : lv === 1 ? 1 : 2);
+                        return;
+                    }
+                    // ② 已显式给出臂选择器 ⇒ 不覆盖（历史 A/B 链接、bench 链接逐字保留）
+                    if (
+                        armKeys.some(function (k) {
+                            return q.has(k);
+                        })
+                    )
+                        return;
+                    var arm = (q.get("arm") || "").toLowerCase();
+                    // ③ 历史 `?arm=base|off` ⇒ 基线档
+                    if (arm === "base" || arm === "off") {
+                        applyLevel(0);
+                        return;
+                    }
+                    // ④ 缺省 / `arm=deploy` / `arm=full` ⇒ 论文报数臂（level=2）；
+                    //    显式 `?lr=0` 一律尊重 ⇒ 落到 level=1（全 SH 展开消融，唯一变量 = lr）
+                    applyLevel(q.get("lr") === "0" ? 1 : 2);
                 } catch (e) {
                     /* 保持原行为 */
                 }
@@ -214,11 +282,18 @@
             <div id="hud-prep-time">Prep: -- ms</div>
             <div id="hud-vram">VRAM: -- MB</div>
             <div id="hud-fps-detail">FPS: -- (avg)</div>
-            <!-- 页面上的低秩开关按钮：点击 = 翻转 URL 里的 lr 并重载（模块级 const 只能靠重载生效） -->
+            <div id="hud-arm">Arm: --</div>
+            <!-- 三级质量档（论文 §5.4.4「管线开关阶梯」）+ 离屏吞吐基准。
+                 点击档位 = 写 URL 参数后整页重载（臂开关都是模块级 const，只能靠重载生效）；
+                 `scene` 等其余参数原样保留。文案由 demo.ts 的 setupTierSwitch() 填。 -->
             <div id="hud-controls">
-                <button id="hud-lr-toggle" type="button">低秩 LR: --</button>
-                <span id="hud-lr-hint"></span>
+                <button class="tier-btn" id="hud-tier-0" type="button" data-level="0">① Baseline Vert</button>
+                <button class="tier-btn" id="hud-tier-1" type="button" data-level="1">② Expand Ablation</button>
+                <button class="tier-btn" id="hud-tier-2" type="button" data-level="2">③ Ours (LR-7)</button>
+                <button id="hud-bench-btn" type="button">⚡ Benchmark</button>
             </div>
+            <!-- 离屏吞吐结果（1600×1063 离屏 FBO，绕开 rAF 的 vsync 封顶） -->
+            <div id="hud-bench">Bench: --</div>
         </div>
 
         <canvas id="canvas"></canvas>

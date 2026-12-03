@@ -1,5 +1,9 @@
 import * as SPLAT from "./src/index";
 import { perf, GpuFrameTimer } from "./src/utils/PerfDebug";
+// [2026-12-03] ⚡ 离屏吞吐基准直接复用 bench 那套仪器（同一份实现 ⇒ 页面按钮与 bench 的数同口径）：
+//   `NonBlockingFrameGate` = 驱动/收口（gputimer / batch 两种模式），`OffscreenGpuTimer` = GPU 计时查询。
+import { NonBlockingFrameGate, OffscreenGpuTimer } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
+import type { OffscreenSyncMode } from "./src/renderers/webgl/utils/OffscreenBenchTarget";
 
 const canvas = document.getElementById("canvas") as HTMLCanvasElement;
 const progressDialog = document.getElementById("progress-dialog") as HTMLDialogElement;
@@ -16,9 +20,13 @@ const hudModelSize = document.getElementById("hud-model-size") as HTMLDivElement
 const hudPrepTime = document.getElementById("hud-prep-time") as HTMLDivElement;
 const hudVram = document.getElementById("hud-vram") as HTMLDivElement;
 const hudFpsDetail = document.getElementById("hud-fps-detail") as HTMLDivElement;
-// [HUD 2026-12-03] 面板上的低秩开关按钮（点击逻辑见 setupLrToggle）
-const hudLrToggle = document.getElementById("hud-lr-toggle") as HTMLButtonElement;
-const hudLrHint = document.getElementById("hud-lr-hint") as HTMLSpanElement;
+// [HUD 2026-12-03] 面板上的三档质量按钮 + ⚡ 离屏吞吐按钮（点击逻辑见 setupTierSwitch / runOffscreenBenchmark）
+const hudArmLine = document.getElementById("hud-arm") as HTMLDivElement;
+const hudBenchLine = document.getElementById("hud-bench") as HTMLDivElement;
+const hudBenchBtn = document.getElementById("hud-bench-btn") as HTMLButtonElement;
+const hudTierButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>("#hud-controls .tier-btn"),
+);
 const fileInput = document.getElementById("file-input") as HTMLInputElement;
 const dropZone = document.getElementById("drop-zone") as HTMLDivElement;
 // [2026-10-13] "默认部署臂"的 URL 注入**已移到 index.html 的 <head> 内联脚本**：加载器/渲染器都在初始化时
@@ -131,6 +139,8 @@ function updateHUD(nowMs: number) {
                 `FPS: ${(1000 / avgFrameMs).toFixed(1)} ` +
                 `(avg ${fpsWindow.length}f, ${avgFrameMs.toFixed(1)} ms/frame)`;
         }
+        // 3) 当前生效的臂（`__CH7_ARM__` 由 RenderProgram 在首帧发布，见 refreshArmLine）
+        refreshArmLine();
     }
 }
 
@@ -980,50 +990,450 @@ function navigateWithTeardown(url: string, replace = false): void {
     }
 }
 
+// ============================================================================================
+// [2026-12-03] 三级质量档（论文 §5.4.4「管线开关阶梯」）
+// ============================================================================================
 /**
- * [HUD 2026-12-03] 面板上的**低秩开关按钮**（页面可见的 UI 开关，不是 URL 参数）。
+ * 三档 = 论文臂表里连续的三行（`docs/thesis/ch7_stage2_o1.md` §2），按钮文案与臂名逐字对应：
  *
- * 为什么点一下要重载页面：`LR_ENABLED`（`RenderProgram.ts:165`）和 `LOW_RANK_RENDER_ENABLED`
- * （`PLYLoader.ts:29`）都是**模块级 const**，在 import 那一刻就固化；解码路径（低秩是否做 `C@B`
- * 重建、是否产出 3 张全 SH 纹理）也在加载时定死 ⇒ 运行期改不了。所以按钮只做两件事：
- *   ① 翻转 URL 里的 `lr`（0 ⇄ 1，`scene=` 等其余参数原样保留）；
- *   ② 重载页面，让加载器与渲染器按新值重新初始化。
+ *   ① Baseline Vert    level=0  不注入任何臂参数 ⇒ 顶点着色器逐点求 SH（历史基线臂 `base`）
+ *   ② Expand Ablation  level=1  `shcache=frag&lr=0&notx=1&nocolortx=1` ⇒ 片元生产遍 + **全 SH 展开**
+ *   ③ Ours (LR-7)      level=2  `shcache=frag&lr=1&notx=1&nocolortx=1` ⇒ 片元生产遍 + 低秩 rank=7
  *
- * 当前 URL 没有 `shcache=frag`（例如 `?arm=base`）时按钮禁用：低秩的 rank 纹理与共享基 UBO
- * 只在 `shcache=frag` 的片元生产遍里上传/绑定（`RenderProgram.ts:3207-3259`），
- * 此时开 `lr=1` 只会得到"只画 DC 项、画面发灰"。
+ * ②→③ 只差 `lr` 一个开关（这正是论文里"低秩展开 vs 全 SH 展开"的消融对，唯一变量）；
+ * ①→② 换的是整条 SH 求值路径（顶点着色器逐点 → 片元生产遍一次算完 + `notx` 把 M 提到 uniform）。
+ *
+ * **为什么点一下必须重载页面**：`LR_ENABLED`（`RenderProgram.ts:165`）、`NOTX_ENABLED`、
+ * `NOCTX_ENABLED`、`LOW_RANK_RENDER_ENABLED`（`PLYLoader.ts:29`）全是**模块级 const**，在 import
+ * 那一刻就固化；解码路径（低秩是否做 `C@B` 重建、是否产出 3 张全 SH 纹理）也在加载时定死
+ * ⇒ 运行期改不了，只能改 URL 后重载。`scene=` 等其余参数原样保留（`new URL(location.href)` 起手）。
  */
-function setupLrToggle(): void {
+const TIER_NAMES = ["Baseline Vert", "Expand Ablation", "Ours (LR-7)"] as const;
+const TIER_PREFIX = ["①", "②", "③"] as const;
+
+/** 每一档要写入 / 删除（`null`）的 URL 参数；`level` 本身由调用方统一写。 */
+function tierUrlParams(level: number): Record<string, string | null> {
+    if (level === 0) {
+        // 基线臂：一条臂参数都不注入。`lr` 也一并删掉（留着 `lr=0` 虽等价，但会让
+        // `__CH7_ARM__.switches` 出现一个不属于该臂的开关，报告核对时会误导）。
+        return { shcache: null, lr: null, notx: null, nocolortx: null, arm: null };
+    }
+    // ②③ 都以片元生产遍为前提（低秩 rank 纹理与共享基 UBO 只在那一遍里上传/绑定）
+    return {
+        shcache: "frag",
+        lr: level === 2 ? "1" : "0",
+        notx: "1",
+        nocolortx: "1",
+        arm: null,
+    };
+}
+
+/**
+ * 判定"当前页面实际处在哪一档"。
+ * 优先信 `level=`（`index.html` 的 head 脚本会把三档参数写全，见那里的注释）；
+ * 手工拼的臂链接（显式 `?shcache=…&lr=…`，head 脚本不覆盖）则按参数反推，
+ * 保证按钮高亮与 `__CH7_ARM__.arm` 说的是同一件事。
+ */
+function detectTierLevel(): 0 | 1 | 2 {
     const q = new URLSearchParams(location.search);
-    const lrOn = q.get("lr") === "1";
-    const fragArm = q.get("shcache") === "frag";
+    const lv = parseInt(q.get("level") || "", 10);
+    if (lv === 0 || lv === 1 || lv === 2) return lv as 0 | 1 | 2;
+    if (q.get("shcache") !== "frag") return 0; // 没有片元生产遍 ⇒ 顶点路径 = 基线档
+    return q.get("lr") === "0" ? 1 : 2;
+}
 
-    hudLrToggle.textContent = `低秩 LR: ${lrOn ? "ON" : "OFF"}`;
-    hudLrToggle.classList.toggle("on", lrOn);
-    hudLrToggle.classList.toggle("off", !lrOn);
+/** 当前生效的臂（`__CH7_ARM__` 由 RenderProgram 在首帧发布）+ 档位，写到面板上。 */
+function refreshArmLine(): void {
+    const arm = (window as unknown as { __CH7_ARM__?: { arm: string; switches: string } }).__CH7_ARM__;
+    const level = detectTierLevel();
+    const tier = `${TIER_PREFIX[level]} ${TIER_NAMES[level]}`;
+    hudArmLine.textContent = arm ? `Arm: ${arm.arm} · level=${level} (${tier})` : `Arm: -- (level=${level})`;
+    if (arm) hudArmLine.title = arm.switches;
+}
 
-    if (!fragArm) {
-        hudLrToggle.disabled = true;
-        hudLrToggle.title =
-            "当前 URL 没有 shcache=frag（非 frag 臂）：低秩 rank 纹理只在片元生产遍里上传绑定，开了会发灰";
-        hudLrHint.textContent = "（当前臂无 shcache=frag，开关不可用；去掉 arm=base 即可）";
-        return;
+/** 按钮文案 / 高亮 / 可用性：当前档禁用（再点一次只是重载同一份配置）。 */
+function refreshTierButtons(): void {
+    const active = detectTierLevel();
+    for (const btn of hudTierButtons) {
+        const lv = parseInt(btn.dataset.level || "", 10);
+        const isActive = lv === active;
+        btn.classList.toggle("active", isActive);
+        btn.disabled = isActive || benchRunning || leavingPage;
+        const params = tierUrlParams(lv);
+        const spec = Object.entries(params)
+            .map(([k, v]) => (v === null ? `删 ${k}` : `${k}=${v}`))
+            .join(" ");
+        btn.title =
+            `level=${lv} · ${TIER_NAMES[lv] ?? "?"}\n${lv === 0 ? "（基线臂：不注入任何臂参数，顶点着色器逐点算 SH）" : spec}` +
+            `\n点击 = 释放显存后整页重载（scene 等其余参数原样保留）`;
+    }
+}
+
+/** 切档：写 URL（保留其余参数）→ 释放资源 → 整页重载。 */
+function switchTier(level: number): void {
+    if (leavingPage || benchRunning) return;
+    if (level === detectTierLevel()) return;
+    const u = new URL(location.href);
+    u.searchParams.set("level", String(level));
+    for (const [k, v] of Object.entries(tierUrlParams(level))) {
+        if (v === null) u.searchParams.delete(k);
+        else u.searchParams.set(k, v);
+    }
+    // [MEMFIX 2026-12-03] 先禁用全部按钮：连点会连发多次整页导航，每次都叠一份峰值内存
+    //   （旧文档的解码数组 + GL 纹理与新文档同时存活）。详见 navigateWithTeardown 的注释。
+    for (const btn of hudTierButtons) btn.disabled = true;
+    hudBenchBtn.disabled = true;
+    console.info(`[tier] 切到 ${TIER_NAMES[level]}（level=${level}）⇒ ${u.toString()}`);
+    navigateWithTeardown(u.toString(), true);
+}
+
+/**
+ * 绑定三档按钮 + ⚡ 离屏吞吐按钮。尽早调用（`main()` 里）：加载中 / 加载失败时也能点，
+ * 切档本身就是"换个配置重载"，不依赖当前场景是否加载成功。
+ */
+function setupTierSwitch(): void {
+    const active = detectTierLevel();
+    for (const btn of hudTierButtons) {
+        const lv = parseInt(btn.dataset.level || "", 10);
+        btn.textContent = `${TIER_PREFIX[lv] ?? ""} ${TIER_NAMES[lv] ?? `level=${lv}`}`;
+        btn.addEventListener("click", () => switchTier(lv));
+    }
+    hudBenchBtn.addEventListener("click", () => {
+        void runOffscreenBenchmark();
+    });
+    refreshTierButtons();
+    refreshArmLine();
+    updateBenchLine(`Bench: 未运行（点 ⚡ 跑 1600×1063 离屏吞吐；当前 ${TIER_PREFIX[active]} ${TIER_NAMES[active]}）`);
+}
+
+// ============================================================================================
+// [2026-12-03] ⚡ 离屏吞吐基准（页面按钮版）
+// ============================================================================================
+/**
+ * 为什么需要这个按钮：面板上的 `FPS` 走 `requestAnimationFrame`，**被显示器的 vsync 封顶**
+ * （手机 60/120 Hz、桌面 60/144 Hz）。三档之间的差距在桌面 GPU 上常常小于一帧的刷新预算
+ * ⇒ 三档读数会一模一样，看不出"这一档到底值不值得开"。离屏基准把画面画到**不呈现的 FBO** 上，
+ * 并用 `MessageChannel` 宏任务链驱动（`setTimeout(0)` 会被 4 ms 钳制、rAF 会被刷新率封顶），
+ * 于是读数反映的是**渲染吞吐**而不是屏幕刷新率。
+ *
+ * 协议与 `bench/bench-offscreen.ts` 的 `runOffscreenProtocol` 同构（同一套离屏 FBO + 直接复用
+ * `OffscreenBenchTarget.ts` 的 `NonBlockingFrameGate` / `OffscreenGpuTimer` 做驱动与收口）：
+ *   ① 目标：`1600×1063` 离屏 FBO（与论文表 5.16 的 `?res=1600x1063` 同口径）；
+ *   ② 驱动：`MessageChannel` 宏任务链，每 `tickevery` 帧让出一次事件循环（手机实测逐帧让出会被
+ *      驱动节奏卡住；`tickevery` 与 bench 的 `?tickevery=` 同名同义）；
+ *   ③ 预热 `warmup` 帧（不计时，末尾排空一次）→ `runs` 批 × `frames` 帧，每批末排空（各批互不干扰）；
+ *   ④ 计时口径：有 `EXT_disjoint_timer_query_webgl2` 就用 **GPU 真实执行毫秒**（本环境里
+ *      `finish()` / `clientWaitSync` / 1×1 `readPixels` 都不保证阻塞，墙钟只能测到"提交速率"）；
+ *      没有就退回 `batch` 墙钟（计时终点取在排空**之后**），并带物理上限守卫（>5000 FPS 只可能是提交速率）。
+ *
+ * 相机在基准期间**保持不动**：与 `bench-offscreen` 一致（不动相机才能和表 5.16 的数对齐），
+ * 也因此**不调** `controls.update()`（否则上一段拖拽的阻尼惯性会把"静止档"变成"运动档"）。
+ * URL 可覆盖：`?warmup=N`、`?frames=N`、`?runs=N`、`?tickevery=N`。
+ */
+const BENCH_TARGET_W = 1600;
+const BENCH_TARGET_H = 1063;
+const BENCH_WARMUP_DEFAULT = 20;
+const BENCH_FRAMES_DEFAULT = 20;
+const BENCH_RUNS_DEFAULT = 3;
+const BENCH_TICK_EVERY_DEFAULT = 16;
+/** 物理上限守卫（与 `bench-shared.ts` 的 `OFFSCREEN_MAX_PLAUSIBLE_FPS` 同值）。 */
+const BENCH_MAX_PLAUSIBLE_FPS = 5000;
+
+/** 是否正在跑离屏基准（期间：档位按钮禁用、rAF 停帧、切档被忽略）。 */
+let benchRunning = false;
+
+function updateBenchLine(text: string): void {
+    hudBenchLine.textContent = text;
+}
+
+/** 读整数型 URL 参数（缺省 / 非法 / 小于下限都退回 fallback）。 */
+function benchParamInt(key: string, fallback: number, min: number): number {
+    try {
+        const raw = new URLSearchParams(location.search).get(key);
+        if (raw === null) return fallback;
+        const n = parseInt(raw, 10);
+        return Number.isFinite(n) && n >= min ? n : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+/** 中位数（空数组 ⇒ 0）。 */
+function benchMedian(values: number[]): number {
+    if (values.length === 0) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** 均值 + 样本标准差（样本数 < 2 时 std = 0）。 */
+function benchMeanStd(values: number[]): { mean: number; std: number; n: number } {
+    const n = values.length;
+    if (n === 0) return { mean: 0, std: 0, n: 0 };
+    const mean = values.reduce((a, b) => a + b, 0) / n;
+    if (n < 2) return { mean, std: 0, n };
+    const variance = values.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1);
+    return { mean, std: Math.sqrt(variance), n };
+}
+
+/**
+ * `MessageChannel` 宏任务让出（与 `bench-shared.ts` 的 `nextMacrotask` 同一思路）。
+ * 单例 channel + 等待队列：`postMessage` 的回调排在当前任务之后，且不受 `setTimeout` 的 4 ms 钳制。
+ */
+let benchTickChannel: MessageChannel | null = null;
+const benchTickWaiters: Array<() => void> = [];
+
+function benchTick(): Promise<void> {
+    return new Promise<void>((resolve) => {
+        if (!benchTickChannel) {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+                const next = benchTickWaiters.shift();
+                if (next) next();
+            };
+            channel.port1.start();
+            benchTickChannel = channel;
+        }
+        benchTickWaiters.push(resolve);
+        benchTickChannel.port2.postMessage(0);
+    });
+}
+
+/** 一批的结果。 */
+interface BenchRunSample {
+    frames: number;
+    elapsedMs: number;
+    fps: number;
+    /** 该批 GPU 计时样本的中位数（ms；本批没取到样本 ⇒ null）。 */
+    gpuMs: number | null;
+}
+
+/** 整轮结果：`fps` 是主指标（有 GPU 计时样本时用 GPU 口径）。 */
+interface BenchOutcome {
+    mode: OffscreenSyncMode;
+    runs: BenchRunSample[];
+    /** 墙钟口径的每批 FPS 均值（副指标：`fps` 用 GPU 口径时，这里仍给墙钟供对照） */
+    fpsMean: number;
+    /** 主指标的标准差（与 `fps` 同口径） */
+    fpsStd: number;
+    /** 主指标 FPS（GPU 口径可用时 = GPU 口径） */
+    fps: number;
+    fpsSource: "gpu-timer" | "wall-clock";
+    /** 全部 GPU 计时样本的中位数（ms；不可用 ⇒ null） */
+    gpuMs: number | null;
+    /** 读数是否物理可信（false 时 `note` 说明原因） */
+    plausible: boolean;
+    note: string;
+    warmup: number;
+    framesPerRun: number;
+    runsCount: number;
+}
+
+/**
+ * 跑协议本体（预热 → runs × frames → 汇总）。**不含**分辨率/离屏目标/相机的保存与还原
+ * （那是 `runOffscreenBenchmark` 的职责，保证异常时也能还原现场）。
+ */
+async function runBenchProtocol(
+    gate: NonBlockingFrameGate,
+    timer: OffscreenGpuTimer,
+    mode: OffscreenSyncMode,
+): Promise<BenchOutcome> {
+    const warmup = benchParamInt("warmup", BENCH_WARMUP_DEFAULT, 0);
+    const framesPerRun = benchParamInt("frames", BENCH_FRAMES_DEFAULT, 1);
+    const runsCount = benchParamInt("runs", BENCH_RUNS_DEFAULT, 1);
+    const tickEvery = benchParamInt("tickevery", BENCH_TICK_EVERY_DEFAULT, 1);
+    // 计时终点：`batch` 模式必须取在**排空之后**（否则量到的只是 CPU 提交速率）；
+    // 其余模式取在末帧提交后，排空放在计时区间之外（与 bench 的 `timingEndAfterDrain` 同一判据）。
+    const timingEndAfterDrain = mode === "batch";
+
+    const renderFrame = () => {
+        gate.beginFrame();
+        renderer.render(scene, camera);
+        gate.afterFrame();
+    };
+    const endRun = async () => {
+        gate.drainAll();
+        // 把还在 GPU 队列里的计时查询等回来（发生在计时区间之外，不影响已取的点）
+        await timer.waitForPending(3000);
+    };
+
+    // ---- 预热（不计时；末尾排空一次，让第 1 批的起表点不背预热残留的 GPU 工作）----
+    updateBenchLine(`Bench: 预热 ${warmup} 帧…（${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 · ${mode}）`);
+    for (let i = 0; i < warmup; i++) {
+        if (i % tickEvery === 0) await benchTick();
+        renderFrame();
+    }
+    await endRun();
+    // 预热帧的 GPU 计时样本**不能进统计**：清空后 `gpuCursor` 从 0 起算，第 1 批只取本批样本
+    // （否则中位数会被预热期偏慢的样本拉高；`reset()` 只清样本，不动 `misses` 账目）。
+    timer.reset();
+
+    // ---- runsCount 批 × framesPerRun 帧 ----
+    const samples: BenchRunSample[] = [];
+    let gpuCursor = 0;
+    for (let run = 0; run < runsCount; run++) {
+        updateBenchLine(`Bench: 第 ${run + 1}/${runsCount} 批（${framesPerRun} 帧）…`);
+        // 起表点与 bench 逐字一致：**第 1 帧画完之后**才取 t0（协议口径，别改成画之前，
+        // 否则与表 5.16 的数不可比）。
+        let t0 = 0;
+        for (let i = 0; i < framesPerRun; i++) {
+            if (i % tickEvery === 0) await benchTick();
+            renderFrame();
+            if (i === 0) t0 = performance.now();
+        }
+        let t1 = performance.now();
+        // 计时终点取法见 `timingEndAfterDrain`；两种情况的排空都在"已取点"之后，
+        // 区别只在于 `batch` 的终点必须等排空完成（它的 elapsed 要覆盖本轮全部 GPU 执行）。
+        if (timingEndAfterDrain) {
+            await endRun();
+            t1 = performance.now();
+        } else {
+            await endRun();
+        }
+        const elapsedMs = t0 > 0 ? t1 - t0 : 0;
+        const runGpu = timer.samples.slice(gpuCursor);
+        gpuCursor = timer.samples.length;
+        samples.push({
+            frames: framesPerRun,
+            elapsedMs,
+            fps: elapsedMs > 0 ? framesPerRun / (elapsedMs / 1000) : 0,
+            gpuMs: runGpu.length > 0 ? benchMedian(runGpu) : null,
+        });
     }
 
-    hudLrHint.textContent = lrOn ? "点一下切到全 SH（lr=0，136 B/点）" : "点一下切回低秩（lr=1，72 B/点）";
-    hudLrToggle.title = `当前 ${lrOn ? "lr=1（低秩 rank 纹理）" : "lr=0（全 SH）"}；点击后重载页面生效`;
-    hudLrToggle.addEventListener("click", () => {
-        if (leavingPage) return;
-        const next = new URL(location.href);
-        next.searchParams.set("lr", lrOn ? "0" : "1");
-        // [MEMFIX 2026-12-03] 先禁用按钮：连点会连发多次整页导航，每次都叠一份峰值内存。
-        hudLrToggle.disabled = true;
-        hudLrHint.textContent = `切换中…（${lrOn ? "lr=1 → lr=0" : "lr=0 → lr=1"}，先释放显存/内存再重载）`;
-        console.info(`[lr] 切换 ${lrOn ? "1 → 0" : "0 → 1"}（低秩 ⇄ 全 SH），释放资源后重载页面…`);
-        // [MEMFIX 2026-12-03] 不再直接 `location.href = …`：必须先 teardown，否则旧文档的
-        //   解码数组 + GL 纹理与新文档同时存活（2× 峰值）⇒ 反复切换后 `Array buffer allocation failed`。
-        navigateWithTeardown(next.toString(), true);
-    });
+    // ---- 汇总 ----
+    const wall = benchMeanStd(samples.map((s) => s.fps));
+    const gpuMsValues = samples.map((s) => s.gpuMs).filter((v): v is number => v !== null);
+    const gpu = benchMeanStd(gpuMsValues.filter((ms) => ms > 0).map((ms) => 1000 / ms));
+    const useGpu = mode === "gputimer" && gpu.n > 0;
+    let plausible = true;
+    let note = "";
+    if (mode === "gputimer" && gpu.n === 0) {
+        plausible = false;
+        note = `GPU 计时扩展可用，但一批有效样本都没取回（misses=${timer.misses}）⇒ 本次读数只能当参考`;
+    } else if (!useGpu && wall.mean > BENCH_MAX_PLAUSIBLE_FPS) {
+        plausible = false;
+        note =
+            `墙钟口径 ${wall.mean.toFixed(0)} FPS 超过物理上限 ${BENCH_MAX_PLAUSIBLE_FPS}` +
+            ` ⇒ 只反映 CPU 提交速率（本环境 finish()/readPixels 不阻塞），不可当渲染能力`;
+    }
+    return {
+        mode,
+        runs: samples,
+        fpsMean: wall.mean,
+        fpsStd: useGpu ? gpu.std : wall.std,
+        fps: useGpu ? gpu.mean : wall.mean,
+        fpsSource: useGpu ? "gpu-timer" : "wall-clock",
+        gpuMs: gpuMsValues.length > 0 ? benchMedian(gpuMsValues) : null,
+        plausible,
+        note,
+        warmup,
+        framesPerRun,
+        runsCount,
+    };
+}
+
+/** 结果 → 面板上的两三行文字。 */
+function formatBenchOutcome(o: BenchOutcome): string {
+    const head =
+        `Bench: ${o.fps.toFixed(1)} FPS${o.fpsSource === "gpu-timer" ? "(GPU)" : ""} ±${o.fpsStd.toFixed(1)}` +
+        ` · ${o.warmup}+${o.runsCount}×${o.framesPerRun} 帧 · ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 · ${o.mode}`;
+    const detail =
+        `\n  GPU ${o.gpuMs !== null ? `${o.gpuMs.toFixed(2)} ms` : "计时不可用"}` +
+        ` · 墙钟 ${o.fpsMean.toFixed(1)} FPS · 每批 ${o.runs.map((r) => r.fps.toFixed(0)).join(" / ")}`;
+    return head + detail + (o.plausible ? "" : `\n  ⚠ ${o.note}`);
+}
+
+/**
+ * ⚡ 按钮入口：**保存现场 → 切基准分辨率 → 建离屏目标 → 跑协议 → 还原现场**。
+ * 还原放在 `finally` 里：即使中途抛错（FBO 不完整、显存不足、上下文丢失），
+ * 用户回到交互时分辨率 / DPR / 焦距 / 机位 / RAF 也必须是原来的样子。
+ */
+async function runOffscreenBenchmark(): Promise<void> {
+    if (benchRunning || leavingPage) return;
+    if (getSplatVertexCount() <= 0) {
+        updateBenchLine("Bench: 场景未就绪（等场景加载完再点）");
+        return;
+    }
+    const gl = renderer.gl;
+    const timer = new OffscreenGpuTimer(gl);
+    // 有 GPU 计时扩展 ⇒ `gputimer`（本环境唯一可信的口径）；没有 ⇒ `batch`（批末排空）
+    const mode: OffscreenSyncMode = timer.supported ? "gputimer" : "batch";
+    const gate = new NonBlockingFrameGate(
+        gl,
+        3,
+        mode,
+        { withTargetBound: <T,>(fn: () => T): T => renderer.withOffscreenTargetBound(fn) },
+        timer,
+    );
+
+    benchRunning = true;
+    stopLoop(); // 基准期间不再有 rAF 抢帧（与 bench 的 `?noraf=1` 同效）
+    hudBenchBtn.disabled = true;
+    refreshTierButtons();
+
+    // ---- 保存现场 ----
+    const savedFx = camera.data.fx;
+    const savedFy = camera.data.fy;
+    const savedW = renderer.canvas.width;
+    const savedPosition = camera.position;
+    const savedRotation = camera.rotation;
+    let outcome: BenchOutcome | null = null;
+
+    try {
+        setBenchmarkResolution(BENCH_TARGET_W, BENCH_TARGET_H);
+        // 【关键】`fx/fy` 是**像素**焦距（投影 = 2f/width）⇒ 画布变宽必须同比例放大，
+        //   否则 FOV 变小、取景与 bench（`?res=1600x1063` 且焦距按宽度缩放）不一致 ⇒ 基准不可比。
+        const scale = BENCH_TARGET_W / Math.max(1, savedW);
+        camera.data.fx = savedFx * scale;
+        camera.data.fy = savedFy * scale;
+        camera.update();
+        if (!renderer.createOffscreenTarget(BENCH_TARGET_W, BENCH_TARGET_H)) {
+            throw new Error("离屏渲染目标创建失败（FBO 不完整 / 显存不足），详见 console 的 [WebGLRenderer] 一行");
+        }
+        outcome = await runBenchProtocol(gate, timer, mode);
+    } catch (err) {
+        console.error("[bench] 离屏基准失败", err);
+        updateBenchLine(`Bench: 失败 — ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+        // ---- 还原现场（顺序：离屏目标 → 焦距/机位 → 自动缩放 → DPR 策略 → RAF）----
+        renderer.disposeOffscreenTarget();
+        camera.data.fx = savedFx;
+        camera.data.fy = savedFy;
+        camera.position = savedPosition;
+        camera.rotation = savedRotation;
+        camera.update();
+        renderer.enableAutoResize(); // 内部 resize()：此时 pixelRatio 仍是 1
+        adjustPixelRatio(); // 按 DPR 策略恢复（与首次加载同一条路径，会再 resize 一次）
+        benchRunning = false;
+        hudBenchBtn.disabled = false;
+        refreshTierButtons();
+        startLoop();
+    }
+
+    if (outcome) {
+        const text = formatBenchOutcome(outcome);
+        updateBenchLine(text);
+        hudBenchLine.title =
+            `口径：${outcome.fpsSource}（${outcome.mode}）；${outcome.warmup} 帧预热 + ` +
+            `${outcome.runsCount} 批 × ${outcome.framesPerRun} 帧；目标 ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 FBO`;
+        console.info(`[bench] ${text.replace(/\n\s*/g, " ")}`);
+        console.table(
+            outcome.runs.map((r, i) => ({
+                batch: i + 1,
+                frames: r.frames,
+                "wall ms": r.elapsedMs.toFixed(1),
+                "wall FPS": r.fps.toFixed(1),
+                "GPU ms": r.gpuMs !== null ? r.gpuMs.toFixed(2) : "-",
+            })),
+        );
+        const arm = (window as unknown as { __CH7_ARM__?: { arm: string } }).__CH7_ARM__;
+        const level = detectTierLevel();
+        console.info(
+            `[bench] 臂=${arm?.arm ?? "?"} · level=${level}（${TIER_NAMES[level]}）` +
+                ` · 三档对比请分别点 ①②③ 后各跑一次（同机同场景；注意热降频，隔几秒再跑第二档）`,
+        );
+    }
 }
 
 /**
@@ -1238,8 +1648,9 @@ function main() {
         console.warn("[gl] webglcontextrestored：纹理/缓冲需重建 ⇒ 重新加载场景");
         flashLoadError("WebGL 上下文已恢复，但纹理/缓冲需重建 ⇒ 点击本横幅重新加载", true);
     });
-    // [HUD 2026-12-03] 面板上的低秩开关按钮：尽早绑定，加载中/加载失败时也能点（切换 = 改 URL + 重载）
-    setupLrToggle();
+    // [HUD 2026-12-03] 面板上的三档质量按钮 + ⚡ 离屏吞吐按钮：尽早绑定，
+    //   加载中 / 加载失败时也能用（切档 = 改 URL + 重载，不依赖当前场景是否加载成功）。
+    setupTierSwitch();
     void populateSceneSelector();
     // [2026-10-13] **不再在这里无条件起 RAF**：数据没齐就渲染会让 `?lr=1` 每帧抛错、画面全黑
     //   （与 bench-view.ts 同一修复）。循环改由加载完成后 `startLoop()` 启动；
@@ -1304,6 +1715,7 @@ async function benchmarkFPS(frameCount: number = 300, batchSize: number = 60) {
 //   __PERF__.scanResolution([1,2,4])    -> auto A/B several resolutions (hold still)
 //   __PERF__.setMaxSplatSize(512)       -> cap max splat footprint (overdraw A/B)
 //   __PERF__.captureFrame("name")       -> save current view as PNG (A/B quality)
+//   __PERF__.bench()                    -> 离屏吞吐基准（与 ⚡ 按钮同一个函数；1600×1063 离屏 FBO）
 (
     window as unknown as {
         __PERF__: {
@@ -1316,6 +1728,7 @@ async function benchmarkFPS(frameCount: number = 300, batchSize: number = 60) {
             captureFrame: (label: string) => void;
             probeCap: (cap?: number) => void;
             probeCapCurve: (caps?: number[]) => void;
+            bench: () => Promise<void>;
         };
     }
 ).__PERF__ = {
@@ -1331,6 +1744,8 @@ async function benchmarkFPS(frameCount: number = 300, batchSize: number = 60) {
     captureFrame,
     probeCap: (cap?: number) => startCapProbe(cap ? [cap] : [256]),
     probeCapCurve: (caps?: number[]) => startCapProbe(caps ?? [384, 256, 160]),
+    // [2026-12-03] 与 ⚡ 按钮同一个函数：`await __PERF__.bench()` 即可在 console 里跑离屏吞吐基准
+    bench: () => runOffscreenBenchmark(),
 };
 
 main();
