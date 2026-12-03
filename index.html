@@ -80,9 +80,9 @@
                 pointer-events: none;
                 z-index: 5;
             }
-            /* [HUD 2026-12-03] 四指标面板（Model / Prep / VRAM / FPS-avg）+ 低秩开关按钮。
-               面板常显（`class="visible"`）：即使本轮加载失败，也能点开关切回另一条路径；
-               数值在加载完成前显示 `--`，由 updateModelInfo() 填真值。 */
+            /* [HUD 2026-12-03] 四指标面板（Model / Prep / VRAM / FPS）+ 两档模式按钮。
+               面板常显（`class="visible"`）：即使本轮加载失败，也能点按钮切到另一条路径；
+               数值在加载完成前显示 `--`，由 updateModelInfo() 填真值（无任何硬编码）。 */
             #hud-panel {
                 position: absolute;
                 top: 52px;
@@ -104,9 +104,13 @@
             #hud-fps-detail {
                 color: #0f0;
             }
-            /* [HUD 2026-12-03] 面板内的交互行（三档质量按钮 + ⚡ 离屏吞吐按钮）。
+            /* 次要行（VRAM 对照值）：灰字，不抢四项主指标的视线 */
+            .hud-dim {
+                color: #9ca3af;
+            }
+            /* [HUD 2026-12-03] 面板内的交互行（两档模式按钮 + ⚡ 离屏吞吐按钮）。
                整块面板是 pointer-events:none（不挡画布拖拽/滚轮），只有这一行放开。
-               窄屏（手机竖屏）上四个按钮会换行，故 flex-wrap。 */
+               窄屏（手机竖屏）上三个按钮会换行，故 flex-wrap。 */
             #hud-controls {
                 margin-top: 6px;
                 display: flex;
@@ -173,34 +177,38 @@
             }
         </style>
         <script>
-            // ============================ 三级质量档（论文 §5.4.4「管线开关阶梯」）============================
-            // 必须在**任何模块脚本之前**写入 URL：加载器与渲染器都在初始化时读 location.search，
-            // 若在模块里再 history.replaceState 已经太晚（loader 读不到 lr=1 会报"低秩载荷缺失"并作废本轮数据）。
+            // ============================ 两种部署模式（论文最终对比：Baseline vs Ours）============================
+            // 必须在**任何模块脚本之前**写入 URL：加载器（PLYLoader）与渲染器（RenderProgram）都在初始化时读
+            // location.search；若在模块里再 history.replaceState 已经太晚（loader 读不到 lr=1 会报"低秩载荷缺失"，
+            // 本轮数据作废）。这就是本脚本只能内联在 <head> 里的原因。
             //
-            //   level=0  Baseline Vert    —— 不注入任何臂参数（顶点着色器逐点算 SH，历史基线臂 `base`）
-            //   level=1  Expand Ablation  —— shcache=frag&notx=1&nocolortx=1（片元生产遍 + **全 SH 展开**）
-            //   level=2  Ours (LR-7)      —— shcache=frag&lr=1&notx=1&nocolortx=1（片元生产遍 + 低秩 rank=7）
+            //   ① tier=base  Baseline —— **不注入任何臂参数**：顶点着色器逐点求值 SH，GPU 侧 3 张全 SH 纹理
+            //                            （96 B/点），即历史基线臂 `base`。
+            //   ② tier=ours  Ours     —— `shcache=frag&lr=1&notx=1&nocolortx=1`：片元生产遍 + 低秩 rank=7
+            //                            （零展开直传：rank 纹理 32 B/点 + RGBA16F 颜色缓存 8 B/点），
+            //                            即论文最终报数臂 FINAL。
             //
-            // [2026-12-03 校准] 三档的参数串与仓库里的**规范臂串逐字一致**，不再自创写法：
-            //   · level=0 = `base`（`docs/thesis/ch7_stage2_o1.md` §2 第 1 行：不传任何开关）
-            //   · level=1 = `frag+notx+nocolortx`（同表第 4 行 `&shcache=frag&notx=1&nocolortx=1`；
-            //               `tools/ch7/ch7_color_gate.ps1` 的 `fragboth` 逐字相同）
-            //   · level=2 = `lr+notx+nocolortx` = 论文报数臂 FINAL（同表第 6 行、`ch7_color_gate.ps1` 的 `lrboth`、
-            //               `tools/ch7/ch7_c_links_final.py:23`、
-            //               `docs/thesis/ch7_offscreen_batch_20261008.md` §7 全部写作
-            //               `&shcache=frag&lr=1&notx=1&nocolortx=1`）
-            //   ⚠ level=1 **不写 `lr=0`**：`LR_ENABLED` 的判据是 `=== "1"`（`RenderProgram.ts:167`），
-            //     `lr=0` 与"不写"完全等价，但会让链接无法与规范臂串逐字对拷（本轮修正点之一）。
-            //   `notx=1` 是规范臂的组成部分（不是可选加速）：它带运行期自证"单对象"
-            //   （`RenderProgram.ts:1774-1784`；多对象会被判 `+notx-rejected` 并作废该轮）。
-            // 档位之间**只差 lr 一个开关**（1 档 → 2 档），1 档相对 0 档则换了整条 SH 求值路径（顶点 → 片元生产遍）。
+            // [2026-12-03] 中间消融态 `Expand`（level=1）已从演示页移除：本页只呈现论文最终对比的两个状态，
+            //   消融阶梯仍保留在 bench 的臂表与报告里（`docs/thesis/ch7_stage2_o1.md` §2）。
             //
-            // [2026-12-03] 缺省（URL 里没有任何臂选择器）**改为 level=2**：演示页首屏就是论文报数的那条臂。
-            //   想复现旧的"无 notx 部署臂"：显式写 `?shcache=frag&lr=1&nocolortx=1`
-            //   （显式给出臂选择器时本脚本一律不覆盖 ⇒ 历史 A/B 链接逐字保留）。
-            //   `?arm=base` / `?arm=off` 仍等价 level=0；`?arm=deploy` / `?arm=full` 仍等价 level=2。
+            // 参数串与仓库里的**规范臂串逐字一致**（不自创写法）：
+            //   · ① = `base`（**不传任何开关**；`RenderProgram.ts:1788` 的默认分支就是 `arm = "base"`）
+            //   · ② = `lr+notx+nocolortx` = `&shcache=frag&lr=1&notx=1&nocolortx=1`
+            //         （同表第 6 行、`tools/ch7/ch7_color_gate.ps1` 的 `lrboth`、
+            //         `tools/ch7/ch7_c_links_final.py:23`、`docs/thesis/ch7_offscreen_batch_20261008.md` §7
+            //         全部写作这一串）
+            //   · `notx=1` 是规范臂的组成部分（不是可选加速）：它带运行期自证"单对象"
+            //     （`RenderProgram.ts:1774-1784`；多对象会被判 `+notx-rejected` 并作废该轮）。
+            // 两档之间换的是**整条 SH 求值路径**（顶点着色器逐点 → 片元生产遍）+ 是否做 45 维展开。
             //
-            // 另外：**`lr` 不算"臂选择器"，只算臂内开关**。原因（实测症状：画面发灰）：
+            // [2026-12-03] 缺省（URL 里既没有 `tier` 也没有任何臂开关）**= ② Ours**：首屏就是论文报数的那条臂。
+            //   显式给出自定义 `shcache` / `lr` / `arm` / `notx` / `nocolortx` 的链接（命令行实验脚本自拼的）
+            //   **一个字符都不改**，逐字保留 ⇒ 历史 A/B 链接与 bench 链接不受影响。
+            //
+            // 旧链接兼容（三级档时代）：`?level=0` ⇒ ①；`?level=1|2` ⇒ ②；`?arm=base|off` ⇒ ①；
+            //   `?arm=deploy|full` ⇒ ②。写回 URL 时会把旧的 `level=` / `arm=` 删掉（两个来源不许打架）。
+            //
+            // 另外：**`lr` 不能单独出现**。原因（实测症状：画面发灰）：
             //   低秩的 rank 纹理与共享基 UBO **只在 `shcache=frag` 的片元生产遍里**上传/绑定
             //   （`RenderProgram.ts:3207-3259`），主 pass 自己不绑 ⇒ `?scene=truck&lr=1`（没有生产遍）
             //   ⇒ 主 pass 采不到 a_j ⇒ 只剩 DC 项 ⇒ 画面发灰（且 `__CH7_ARM__.arm` 会标成 `base`）。
@@ -208,57 +216,49 @@
             (function () {
                 try {
                     var q = new URLSearchParams(location.search);
-                    var armKeys = ["shcache", "notx", "nocolortx"];
                     var u = new URL(location.href);
-                    /** 清掉所有臂参数（含 `arm=` 别名）——三档都会先清再加，避免新旧参数混着生效。 */
-                    var clearArm = function () {
-                        armKeys.forEach(function (k) {
-                            u.searchParams.delete(k);
+                    var has = function (k) {
+                        return q.has(k);
+                    };
+                    /** 任何一条臂开关（含 `arm=` 别名）都算"调用方自己指定了臂"。 */
+                    var armKeys = ["shcache", "lr", "arm", "notx", "nocolortx"];
+
+                    // ① 显式档位 ⇒ 唯一权威（HUD 上两个按钮的点击走的就是这条路径）
+                    var tier = (q.get("tier") || "").toLowerCase();
+                    if (tier !== "base" && tier !== "ours") {
+                        // ② 旧链接（三级档时代）⇒ 映射到两档
+                        var lv = parseInt(q.get("level") || "", 10);
+                        var arm = (q.get("arm") || "").toLowerCase();
+                        if (lv === 0 || arm === "base" || arm === "off") tier = "base";
+                        else if (lv >= 1) tier = "ours";
+                        else tier = "";
+                    }
+                    // ③ 命令行实验脚本自拼的臂参数（没有 tier / level）⇒ 原样尊重，一个字符都不改
+                    if (!tier && armKeys.some(has)) return;
+                    // ④ 缺省 = 论文最终报数配置
+                    if (!tier) tier = "ours";
+
+                    var put = function (k, v) {
+                        if (v === null) u.searchParams.delete(k);
+                        else u.searchParams.set(k, v);
+                    };
+                    put("tier", tier);
+                    put("level", null); // 旧参数不再写入（避免与 tier 打架）
+                    put("arm", null);
+                    if (tier === "base") {
+                        // 基线臂没有低秩路径：`lr` 一并清掉（留着 `lr=0` 虽等价，但会让
+                        // `__CH7_ARM__.switches` 出现一个不属于该臂的开关，报告核对时会误导）。
+                        ["shcache", "lr", "notx", "nocolortx"].forEach(function (k) {
+                            put(k, null);
                         });
-                        u.searchParams.delete("arm");
-                    };
-                    /** 按档位写 URL（`level` 由调用方保证已设）。 */
-                    var applyLevel = function (lv) {
-                        clearArm();
-                        if (lv === 0) {
-                            // 基线臂没有低秩路径：连 `lr` 也清掉（留着 `lr=0` 虽等价，但会让
-                            // `__CH7_ARM__.switches` 出现一个不属于该臂的开关，报告核对时会误导）。
-                            u.searchParams.delete("lr");
-                        } else {
-                            u.searchParams.set("shcache", "frag");
-                            // [2026-12-03 校准] level=2 才写 `lr=1`；level=1（全 SH 展开消融）**不写 `lr`**
-                            //   —— 规范臂串 `&shcache=frag&notx=1&nocolortx=1` 里没有 `lr`，
-                            //   而 `lr=0` 与"不写"在 `RenderProgram` 里完全等价（判据是 `=== "1"`）。
-                            if (lv === 2) u.searchParams.set("lr", "1");
-                            else u.searchParams.delete("lr");
-                            u.searchParams.set("notx", "1");
-                            u.searchParams.set("nocolortx", "1");
-                        }
-                        u.searchParams.set("level", String(lv));
-                        history.replaceState(null, "", u.toString());
-                    };
-                    // ① 显式 `level` ⇒ 它是唯一权威（HUD 上的三档按钮点击走的就是这条路径）
-                    if (q.has("level")) {
-                        var lv = parseInt(q.get("level"), 10);
-                        applyLevel(lv === 0 ? 0 : lv === 1 ? 1 : 2);
-                        return;
+                    } else {
+                        put("shcache", "frag");
+                        put("lr", "1");
+                        put("notx", "1");
+                        put("nocolortx", "1");
                     }
-                    // ② 已显式给出臂选择器 ⇒ 不覆盖（历史 A/B 链接、bench 链接逐字保留）
-                    if (
-                        armKeys.some(function (k) {
-                            return q.has(k);
-                        })
-                    )
-                        return;
-                    var arm = (q.get("arm") || "").toLowerCase();
-                    // ③ 历史 `?arm=base|off` ⇒ 基线档
-                    if (arm === "base" || arm === "off") {
-                        applyLevel(0);
-                        return;
-                    }
-                    // ④ 缺省 / `arm=deploy` / `arm=full` ⇒ 论文报数臂（level=2）；
-                    //    显式 `?lr=0` 一律尊重 ⇒ 落到 level=1（全 SH 展开消融，唯一变量 = lr）
-                    applyLevel(q.get("lr") === "0" ? 1 : 2);
+                    var next = u.toString();
+                    if (next !== location.href) history.replaceState(null, "", next);
                 } catch (e) {
                     /* 保持原行为 */
                 }
@@ -290,20 +290,24 @@
 
         <div id="fps-counter">FPS: 0</div>
 
-        <!-- [HUD 2026-12-03] 四指标面板：数值全部由 demo.ts 实时计算（无硬编码）。 -->
+        <!-- [HUD 2026-12-03] 四指标面板：数值全部由 demo.ts 实时计算（无硬编码）。
+             Model = 真实读入字节数 + 真实点数 N；Prep = 读取 + 解码/展开 + 纹理创建上传；
+             VRAM  = 按渲染器**实际分配**的 texWidth×texHeight 逐纹理累加；FPS = 在屏滑动窗口。 -->
         <div id="hud-panel" class="visible">
             <div id="hud-model-size">Model: -- MB</div>
             <div id="hud-prep-time">Prep: -- ms</div>
             <div id="hud-vram">VRAM: -- MB</div>
-            <div id="hud-fps-detail">FPS: -- (avg)</div>
+            <div id="hud-vram-cmp" class="hud-dim">对照: --</div>
+            <div id="hud-fps-detail">FPS: --</div>
+            <!-- 实际生效的臂（与 __CH7_ARM__ 同源，蓝字见 #hud-arm）：URL 只能证明"请求了什么"，
+                 这一行才能证明"真的跑了什么"，是两档读数可信的前提 -->
             <div id="hud-arm">Arm: --</div>
-            <!-- 三级质量档（论文 §5.4.4「管线开关阶梯」）+ 离屏吞吐基准。
-                 点击档位 = 写 URL 参数后整页重载（臂开关都是模块级 const，只能靠重载生效）；
+            <!-- 两种部署模式（论文最终对比）+ 离屏吞吐基准。
+                 点击模式 = 写 URL 参数后整页重载（臂开关都是模块级 const，只能靠重载生效）；
                  `scene` 等其余参数原样保留。文案由 demo.ts 的 setupTierSwitch() 填。 -->
             <div id="hud-controls">
-                <button class="tier-btn" id="hud-tier-0" type="button" data-level="0">① Baseline Vert</button>
-                <button class="tier-btn" id="hud-tier-1" type="button" data-level="1">② Expand Ablation</button>
-                <button class="tier-btn" id="hud-tier-2" type="button" data-level="2">③ Ours (LR-7)</button>
+                <button class="tier-btn" id="hud-tier-0" type="button" data-level="0">① Baseline</button>
+                <button class="tier-btn" id="hud-tier-1" type="button" data-level="1">② Ours (LR-7)</button>
                 <button id="hud-bench-btn" type="button">⚡ Benchmark</button>
             </div>
             <!-- 离屏吞吐结果（1600×1063 离屏 FBO，绕开 rAF 的 vsync 封顶） -->

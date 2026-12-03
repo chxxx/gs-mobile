@@ -14,18 +14,15 @@ import {
     syncPolicyLabelWithNote,
 } from "./bench/bench-offscreen";
 import type { OffscreenGateSample, OffscreenProtocolResult } from "./bench/bench-offscreen";
-// 参数解析/缺省值/驱动选择与 bench 共用同一份实现（`bench-shared.ts` 同样不 import `src/`）：
-//   `warmup=90 / runs=5 / frames=300 / tickevery=16 / sync=gputimer / fences=3` 全部与论文协议逐字一致
-//   （见 `OFFSCREEN_DEFAULTS` 与 `offscreen*()` 的注释）。
+// 参数解析/缺省值/驱动选择与 bench 共用同一份实现（`bench-shared.ts` 不 import `src/`）：
+//   · `param()` / `offscreenSyncMode()` / `offscreenMaxFencesInFlight()` 直接复用（同步策略与栅栏上限
+//     必须与 bench 逐字同源，否则两处读数不可比）；
+//   · **预热/批数/帧数不用 `OFFSCREEN_DEFAULTS`**（那是桌面长测的 90 + 5×300 = 1590 帧）：演示页默认走
+//     移动端短促协议 20 + 5×20 = 120 帧，见下方 `DEMO_BENCH_DEFAULTS`（手机连续满载十几秒会热降频）。
 import {
-    OFFSCREEN_DEFAULTS,
     meanStd,
-    offscreenFramesPerRun,
     offscreenMaxFencesInFlight,
-    offscreenRunCount,
     offscreenSyncMode,
-    offscreenTickEvery,
-    offscreenWarmupFrames,
     param as benchParam,
 } from "./bench/bench-shared";
 import type { ThroughputDriver } from "./bench/bench-shared";
@@ -36,16 +33,18 @@ const progressIndicator = document.getElementById("progress-indicator") as HTMLP
 const progressContainer = document.getElementById("progress-container") as HTMLDivElement;
 const fpsCounter = document.getElementById("fps-counter") as HTMLDivElement;
 // [HUD 2026-12-03] 四指标面板。数值全部实时计算，无硬编码：
-//   · Model ← PLYLoader 发布的 `window.__LAST_LOAD_STATS__.sizeBytes`（真实读入字节数）
-//   · Prep  ← 同上的 `downloadMs` / `decodeMs`（读取 → 缓冲 → Splat 数据就绪）
-//   · VRAM  ← 本仓库 WebGL2 纹理布局 × 实际点数（见 estimateVramBytes）
+//   · Model ← PLYLoader 发布的 `window.__LAST_LOAD_STATS__.sizeBytes`（真实读入字节数）+ 真实点数 N
+//   · Prep  ← 同上的 `downloadMs` / `decodeMs` + 首帧纹理创建/上传耗时（见 primeFirstFrame）
+//   · VRAM  ← 渲染器**实际分配**的每张纹理 `texWidth × texHeight × 每纹素字节`（见 estimateVram）
 //   · FPS   ← 30 帧滑动窗口平均（见 updateHUD）
 const hudPanel = document.getElementById("hud-panel") as HTMLDivElement;
 const hudModelSize = document.getElementById("hud-model-size") as HTMLDivElement;
 const hudPrepTime = document.getElementById("hud-prep-time") as HTMLDivElement;
 const hudVram = document.getElementById("hud-vram") as HTMLDivElement;
+/** VRAM 的对照行（同一份点数换成另一条路径的占用；灰字，避免抢主指标视线）。 */
+const hudVramCmp = document.getElementById("hud-vram-cmp") as HTMLDivElement;
 const hudFpsDetail = document.getElementById("hud-fps-detail") as HTMLDivElement;
-// [HUD 2026-12-03] 面板上的三档质量按钮 + ⚡ 离屏吞吐按钮（点击逻辑见 setupTierSwitch / runOffscreenBenchmark）
+// [HUD 2026-12-03] 面板上的两档模式按钮 + ⚡ 离屏吞吐按钮（点击逻辑见 setupTierSwitch / runOffscreenBenchmark）
 const hudArmLine = document.getElementById("hud-arm") as HTMLDivElement;
 const hudBenchLine = document.getElementById("hud-bench") as HTMLDivElement;
 const hudBenchBtn = document.getElementById("hud-bench-btn") as HTMLButtonElement;
@@ -83,13 +82,19 @@ let prevViewProj: Float32Array | null = null;
 // ---- [HUD 2026-12-03] 面板状态（全部由 updateModelInfo / updateHUD 实时写入）----
 /** 本轮实际读入的 PLY/QPLY 字节数（来自 `window.__LAST_LOAD_STATS__.sizeBytes`）。 */
 let modelSizeBytes = 0;
-/** 本轮"开始读取 → 数据可渲染"的真实耗时（读取 + 解码）。 */
+/** Prep 三段真实耗时（ms）：读取 → 解码（含 45 维展开）→ 首帧纹理创建与上传。 */
+let prepLoadMs = 0;
+let prepDecodeMs = 0;
+/** 首帧（建 RenderData + 创建/上传所有纹理 + 编译 program）耗时；-1 = 还没跑过。 */
+let prepUploadMs = -1;
+/** 本轮"开始读取 → 纹理上传完毕可渲染"的总耗时（= 三段之和）。 */
 let prepTimeMs = 0;
-/** 当前布局下的显存估算（MB），以及同一份点数的全 SH 对照值。 */
-let vramMB = 0;
-let vramFullMB = 0;
-/** 当前是否走低秩（rank 纹理）路径 ⇒ 决定 VRAM 行显示"vs 全 SH"对照还是"(full SH)"。 */
-let vramLowRank = false;
+/** 显存明细：按渲染器**实际分配**的每张纹理逐项累加（见 estimateVram）。 */
+let vramTotalBytes = 0;
+let vramPerPoint = 0;
+let vramComposition = "";
+let vramCounterfactualBytes = 0;
+let vramCounterfactualLabel = "";
 /** 最近 FPS_WINDOW_SIZE 帧的帧间隔（ms）⇒ 平滑后的 FPS，避免瞬时抖动。 */
 const fpsWindow: number[] = [];
 const FPS_WINDOW_SIZE = 30;
@@ -160,116 +165,240 @@ function updateHUD(nowMs: number) {
 
         if (fpsWindow.length > 0) {
             const avgFrameMs = fpsWindow.reduce((a, b) => a + b, 0) / fpsWindow.length;
-            hudFpsDetail.textContent =
-                `FPS: ${(1000 / avgFrameMs).toFixed(1)} ` +
-                `(avg ${fpsWindow.length}f, ${avgFrameMs.toFixed(1)} ms/frame)`;
+            // 在屏实时帧率（常规交互口径）：30 帧滑动窗口，避免瞬时抖动
+            hudFpsDetail.textContent = `FPS: ${(1000 / avgFrameMs).toFixed(1)} (avg ${fpsWindow.length}f · ${avgFrameMs.toFixed(1)} ms/帧)`;
         }
         // 3) 当前生效的臂（`__CH7_ARM__` 由 RenderProgram 在首帧发布，见 refreshArmLine）
         refreshArmLine();
     }
 }
 
-/**
- * [HUD 2026-12-03] 逐点 GPU 显存（按**本仓库真实纹理布局**算，不用经验常数）：
- *
- *   · splat 属性纹理 —— `RenderData` 的 `2048 × ⌈2N/2048⌉` RGBA32UI
- *                        ⇒ 每点 2 texel × 16 B = **32 B**
- *   · 逐点下标 ×2    —— `transformIndices` / `colorTransformIndices`（`1024 × ⌈N/1024⌉` R32UI）
- *                        ⇒ 每点 2 × 4 B = **8 B**
- *   · 全 SH 颜色     —— 3 张 `sh.width × sh.height` RGBA32UI（每点每通道 2 texel）
- *                        ⇒ 每点 3 × 32 B = **96 B**
- *                        （`?shfmt=f16` 上传的是 `2w × h` RGBA16F，每点字节数不变）
- *   · 低秩 rank      —— 1 张 `lowRank.width × lowRank.height` RGBA32UI
- *                        ⇒ 每点 2 texel × 16 B = **32 B**（rank + f_dc 共 6 个 uint 有值、2 个补 0）
- *
- * ⇒ 低秩 **72 B/点**，全 SH **136 B/点**（差值就是低秩省下的那部分）。
- * 只统计"模型侧"纹理；`shcache=frag` 的颜色缓存、`prep=1` 的 T0/T1 属于**视图期**缓存，不计入。
- */
-function estimateVramBytes(): { totalBytes: number; fullBytes: number; lowRank: boolean } {
-    // 与 `RenderData` 构造函数同一口径：所有 Splat 的点数累加进同一张属性纹理；
-    // SH 只支持单对象（多对象时渲染器会回退到 base color，见 RenderData 的 warn）。
-    let vertexCount = 0;
-    let sh: SPLAT.SphericalHarmonicsData | null = null;
+/** 当前生效的臂（`__CH7_ARM__` 由 `RenderProgram.publishEffectiveArm()` 在首帧按**实际建成的 program** 发布）。 */
+function currentArmInfo(): { arm: string; switches: string } | null {
+    return (window as unknown as { __CH7_ARM__?: { arm: string; switches: string } }).__CH7_ARM__ ?? null;
+}
+
+/** 场景里第一份 SH 数据（`RenderData` 只支持单对象带 SH，多对象时渲染器会退回基础色）。 */
+function firstSphericalHarmonics(): SPLAT.SphericalHarmonicsData | null {
     for (const obj of scene.objects) {
-        if (obj instanceof SPLAT.Splat && obj.data) {
-            vertexCount += obj.data.vertexCount;
-            if (!sh && obj.data.sphericalHarmonics) sh = obj.data.sphericalHarmonics;
-        }
+        if (obj instanceof SPLAT.Splat && obj.data?.sphericalHarmonics) return obj.data.sphericalHarmonics;
     }
-    if (vertexCount <= 0) return { totalBytes: 0, fullBytes: 0, lowRank: false };
+    return null;
+}
 
-    // 属性纹理：与 `RenderData` 构造函数同一算式（width 固定 2048，每点 2 个 RGBA32UI texel）
-    const attributeBytes = 2048 * Math.ceil((2 * vertexCount) / 2048) * 16;
-    // 两张逐点下标表：width 固定 1024 的 R32UI
-    const indexBytes = 2 * 1024 * Math.ceil(vertexCount / 1024) * 4;
+/** 是否**真的**在低秩路径上：臂标签优先（它反映实际建成的 program），首帧前退回载荷/URL。 */
+function isLowRankActive(): boolean {
+    const arm = currentArmInfo();
+    if (arm) return arm.arm.startsWith("lr");
+    if (firstSphericalHarmonics()?.lowRank) return true;
+    try {
+        return new URLSearchParams(location.search).get("lr") === "1";
+    } catch {
+        return false;
+    }
+}
 
-    const lowRank = sh?.lowRank;
-    let colorBytes = 0;
-    if (lowRank) {
-        colorBytes = lowRank.width * lowRank.height * 16;
+/** 是否**真的**有 RGBA16F 颜色缓存（`shcache=frag` 的片元生产遍建成了）。 */
+function isColorCacheActive(): boolean {
+    const arm = currentArmInfo();
+    if (arm) return /^(lr|frag|frozen)/.test(arm.arm);
+    try {
+        return new URLSearchParams(location.search).get("shcache") === "frag";
+    } catch {
+        return false;
+    }
+}
+
+interface VramPart {
+    name: string;
+    bytes: number;
+    perPoint: number;
+}
+
+interface VramReport {
+    vertexCount: number;
+    parts: VramPart[];
+    totalBytes: number;
+    perPoint: number;
+    /** 同一份点数换成**另一条**路径的占用（用于"显存减半"对照；算式与上表同源）。 */
+    otherBytes: number;
+    otherLabel: string;
+    lowRank: boolean;
+}
+
+/**
+ * [HUD 2026-12-03] 显存 = **渲染器实际分配的每张纹理** `texWidth × texHeight × 每纹素字节` 之和。
+ * 尺寸优先取真值（`renderData.width/height/…`、`sh.width/height`、`lowRank.width/height`），
+ * 首帧之前才退回与分配代码**逐字相同**的算式。绝不按"点数 × 经验常数"拍脑袋。
+ *
+ * 本仓库真实布局（出处逐条标注）：
+ *   · 属性纹理   `RenderData.ts:76-78`      `2048 × ⌈2N/2048⌉` RGBA32UI ⇒ 16 B/texel（每点 2 texel = 32 B）
+ *   · 变换下标   `RenderData.ts:84-86`      `1024 × ⌈N/1024⌉`  R32UI   ⇒ 4 B/texel（每点 1 texel = 4 B）
+ *   · 颜色变换下标 `RenderData.ts:97-101`   同上                            ⇒ 每点 4 B
+ *   · 全 SH      `PLYLoader.ts:480-487`     3 张 `2048 × ⌈2N/2048⌉` RGBA32UI ⇒ 3 × 32 B = 96 B/点
+ *   · 低秩 rank  `QPLYLoaderUtils.ts:877`   `2048 × ⌈2N/2048⌉` RGBA32UI ⇒ 2 texel = 32 B/点
+ *                                          （纹素 0 = rank 系数、纹素 1 = DC 的 3 个 half）
+ *   · 颜色缓存   `RenderProgram.ts:2887`    `2048 × ⌈N/2048⌉`  RGBA16F   ⇒ 8 B/texel = 8 B/点（仅 shcache=frag）
+ *
+ * ⇒ Baseline **136 B/点**（32 + 8 + 96）；Ours **80 B/点**（32 + 8 + 32 + 8 缓存）。
+ * 两张下标表与颜色缓存都是**真实常驻纹理**，所以一并计入（只报"32+32"会把 Ours 的缓存藏掉）。
+ */
+function estimateVram(): VramReport {
+    const n = getSplatVertexCount();
+    const sh = firstSphericalHarmonics();
+    const lowRank = sh?.lowRank ?? null;
+    const lowRankActive = isLowRankActive() && !!lowRank;
+    const cacheActive = isColorCacheActive();
+    const rd = renderer.renderProgram.renderData;
+
+    // ---- 真实分配的尺寸（首帧后 `renderData` 就是真值）----
+    const attrW = rd?.width ?? 2048;
+    const attrH = rd?.height ?? Math.ceil((2 * n) / 2048);
+    const idxW = rd?.transformIndicesWidth ?? 1024;
+    const idxH = rd?.transformIndicesHeight ?? Math.ceil(n / 1024);
+    const cIdxW = rd?.colorTransformIndicesWidth ?? 1024;
+    const cIdxH = rd?.colorTransformIndicesHeight ?? Math.ceil(n / 1024);
+    // 颜色缓存：`RenderProgram.ts:2887-2888` 固定 2048 宽、高度 ⌈N/2048⌉、RGBA16F(8 B/texel)
+    const cacheBytes = 2048 * Math.max(1, Math.ceil(n / 2048)) * 8;
+
+    const parts: VramPart[] = [];
+    const push = (name: string, bytes: number): void => {
+        parts.push({ name, bytes, perPoint: n > 0 ? bytes / n : 0 });
+    };
+    push("attr", attrW * attrH * 16);
+    push("idx", idxW * idxH * 4 + cIdxW * cIdxH * 4);
+    if (lowRankActive && lowRank) {
+        push("rank", lowRank.width * lowRank.height * 16);
     } else if (sh) {
-        colorBytes = 3 * sh.width * sh.height * 16;
+        push("sh", 3 * sh.width * sh.height * 16);
     }
+    if (cacheActive) push("cache", cacheBytes);
 
-    // 对照项：同一份点数的"全 SH"占用（3 张 RGBA32UI，与 PLYLoader 的 shTextureHeight 同算式）
-    const fullColorBytes = 3 * 2048 * Math.ceil((2 * vertexCount) / 2048) * 16;
+    const totalBytes = parts.reduce((a, p) => a + p.bytes, 0);
+
+    // ---- 对照：同一份点数换成另一条路径（同一套算式 ⇒ 两边口径一致）----
+    const baseBytes = attrW * attrH * 16 + idxW * idxH * 4 + cIdxW * cIdxH * 4;
+    const shTexBytes = 3 * 2048 * Math.ceil((2 * n) / 2048) * 16;
+    const rankTexBytes = 2048 * Math.ceil((2 * n) / 2048) * 16;
+    const otherBytes = lowRankActive ? baseBytes + shTexBytes : baseBytes + rankTexBytes + cacheBytes;
 
     return {
-        totalBytes: attributeBytes + indexBytes + colorBytes,
-        fullBytes: attributeBytes + indexBytes + fullColorBytes,
-        lowRank: !!lowRank,
+        vertexCount: n,
+        parts,
+        totalBytes,
+        perPoint: n > 0 ? totalBytes / n : 0,
+        otherBytes,
+        otherLabel: lowRankActive ? "全 SH (Baseline)" : "Ours (LR-7)",
+        lowRank: lowRankActive,
     };
 }
 
-/**
- * [HUD 2026-12-03] 渲染 VRAM 行（由 `updateModelInfo` 在加载完成后调用）。
- */
-function renderVramLine() {
-    let text: string;
-    if (vramMB <= 0) {
-        text = "VRAM: -- MB";
-    } else if (vramLowRank && vramFullMB > 0) {
-        const saving = (1 - vramMB / vramFullMB) * 100;
-        text = `VRAM: ${vramMB.toFixed(1)} MB (-${saving.toFixed(1)}% vs ${vramFullMB.toFixed(1)} MB full SH)`;
-    } else {
-        text = `VRAM: ${vramMB.toFixed(1)} MB (full SH)`;
-    }
-    hudVram.textContent = text;
+/** 点数的人类可读写法（613000 ⇒ `613k`，1.2e6 ⇒ `1.20M`）。 */
+function formatCount(n: number): string {
+    if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(0)}k`;
+    return String(n);
 }
 
 /**
- * [HUD 2026-12-03] 加载完成后刷新面板（Model / Prep / VRAM）。
- * 数据源只有两个：`window.__LAST_LOAD_STATS__`（PLYLoader 解码结束时写入）+ 场景里真实的点数。
+ * [HUD 2026-12-03] 渲染 VRAM 行（由 `updateModelInfo` 调用；臂标签发布后也会再刷一次）。
+ * 主行 = 当前路径的真实占用 + 每点字节构成；次行 = 同一份点数换成另一条路径的对照。
  */
-function updateModelInfo() {
+function renderVramLine(): void {
+    if (vramTotalBytes <= 0) {
+        hudVram.textContent = "VRAM: -- MB";
+        hudVramCmp.textContent = "对照: --";
+        return;
+    }
+    const mb = vramTotalBytes / 1e6;
+    hudVram.textContent = `VRAM: ${mb.toFixed(1)} MB (${vramPerPoint.toFixed(0)} B/pt = ${vramComposition})`;
+    hudVram.title =
+        `逻辑纹理显存 ${vramTotalBytes.toLocaleString()} B ÷ ${getSplatVertexCount().toLocaleString()} 点 ` +
+        `= ${vramPerPoint.toFixed(1)} B/点（按渲染器实际分配的 texWidth×texHeight 逐张累加）`;
+    if (vramCounterfactualBytes > 0) {
+        const delta = (vramCounterfactualBytes / vramTotalBytes - 1) * 100;
+        hudVramCmp.textContent =
+            `对照 ${vramCounterfactualLabel}: ${(vramCounterfactualBytes / 1e6).toFixed(1)} MB ` +
+            `(${delta >= 0 ? "+" : ""}${delta.toFixed(0)}%)`;
+    } else {
+        hudVramCmp.textContent = "对照: --";
+    }
+}
+
+/**
+ * [HUD 2026-12-03] 重算并渲染 VRAM 行（`updateModelInfo` 与"臂标签发布后"都走这里）。
+ * 返回明细，便于调用方打印可核对的一行。
+ */
+function refreshVram(): VramReport {
+    const vram = estimateVram();
+    vramTotalBytes = vram.totalBytes;
+    vramPerPoint = vram.perPoint;
+    vramComposition = vram.parts.map((p) => `${p.name}${p.perPoint.toFixed(0)}`).join("+");
+    vramCounterfactualBytes = vram.otherBytes;
+    vramCounterfactualLabel = vram.otherLabel;
+    renderVramLine();
+    return vram;
+}
+
+/**
+ * [HUD 2026-12-03] 刷新面板（Model / Prep / VRAM）。
+ * 数据源只有两个：`window.__LAST_LOAD_STATS__`（PLYLoader 解码结束时写入）+ 场景里真实的点数。
+ * 可重复调用（加载失败、臂标签发布后都会再调一次），任何一项都来自运行态，无硬编码。
+ */
+function updateModelInfo(): void {
     const vertexCount = getSplatVertexCount();
     const stats = (window as unknown as { __LAST_LOAD_STATS__?: SPLAT.LoadStats }).__LAST_LOAD_STATS__;
 
     if (stats) {
         modelSizeBytes = stats.sizeBytes;
-        prepTimeMs = stats.prepMs;
-        hudModelSize.textContent = `Model: ${(modelSizeBytes / 1e6).toFixed(2)} MB, ${vertexCount.toLocaleString()} splats`;
-        hudPrepTime.textContent =
-            `Prep: ${prepTimeMs.toFixed(0)} ms ` +
-            `(load ${stats.downloadMs.toFixed(0)} + decode ${stats.decodeMs.toFixed(0)})`;
-    } else {
-        hudModelSize.textContent = `Model: -- MB, ${vertexCount.toLocaleString()} splats`;
-        hudPrepTime.textContent = "Prep: -- ms";
+        prepLoadMs = stats.downloadMs;
+        prepDecodeMs = stats.decodeMs;
     }
+    // Prep 总时长 = 读取 + 解码（含 45 维展开）+ 首帧纹理创建/上传；后两段正是两档差距所在。
+    prepTimeMs = (stats ? stats.prepMs : 0) + Math.max(0, prepUploadMs);
 
-    const vram = estimateVramBytes();
-    vramMB = vram.totalBytes / 1e6;
-    vramFullMB = vram.fullBytes / 1e6;
-    vramLowRank = vram.lowRank;
-    renderVramLine();
+    const sizeText = stats ? `${(modelSizeBytes / 1e6).toFixed(2)} MB` : "-- MB";
+    hudModelSize.textContent = `Model: ${sizeText} · ${formatCount(vertexCount)} pts`;
+    hudPrepTime.textContent = stats
+        ? `Prep: ${prepTimeMs.toFixed(0)} ms (load ${prepLoadMs.toFixed(0)} + decode ${prepDecodeMs.toFixed(0)}` +
+          ` + upload ${prepUploadMs >= 0 ? prepUploadMs.toFixed(0) : "--"})`
+        : "Prep: -- ms";
+    hudPrepTime.title =
+        "load = 下载/读文件 → 内存缓冲；decode = 缓冲 → Splat 数据就绪（含低秩系数 C@B 展开成 45 维）；" +
+        "upload = 首帧建 RenderData + 创建/上传全部纹理 + 编译 program 的墙钟耗时。";
+
+    const vram = refreshVram();
 
     hudPanel.classList.add("visible");
     console.info(
         `[HUD] size=${(modelSizeBytes / 1e6).toFixed(2)} MB, splats=${vertexCount}, ` +
-            `prep=${prepTimeMs.toFixed(0)} ms (load ${stats ? stats.downloadMs.toFixed(0) : "-"} + ` +
-            `decode ${stats ? stats.decodeMs.toFixed(0) : "-"}), ` +
-            `vram=${vramMB.toFixed(2)} MB (full SH ${vramFullMB.toFixed(2)} MB, lowRank=${vram.lowRank})`,
+            `prep=${prepTimeMs.toFixed(0)} ms (load ${prepLoadMs.toFixed(0)} + decode ${prepDecodeMs.toFixed(0)} + ` +
+            `upload ${prepUploadMs >= 0 ? prepUploadMs.toFixed(0) : "-"}), ` +
+            `vram=${(vramTotalBytes / 1e6).toFixed(2)} MB = ` +
+            vram.parts.map((p) => `${p.name} ${(p.bytes / 1e6).toFixed(2)}MB(${p.perPoint.toFixed(0)}B/pt)`).join(" + ") +
+            ` ⇒ ${vramPerPoint.toFixed(0)} B/pt；对照 ${vram.otherLabel} ${(vram.otherBytes / 1e6).toFixed(2)} MB`,
     );
+}
+
+/**
+ * [HUD 2026-12-03] **首帧预热渲染**：把"建 RenderData（WASM 打包）+ 创建/上传全部纹理 + 编译 program"
+ * 这段真实准备耗时量出来，计入 `Prep`。
+ *
+ * 为什么必须显式跑一次：这些工作发生在 `renderer.render()` **第一次被调用**时
+ * （`RenderProgram.ts:2073/2568` 建 `RenderData`，`uploadSphericalHarmonics()` 上传 SH/rank 纹理），
+ * 而 `__LAST_LOAD_STATS__.prepMs` 只覆盖"读取 + 解码"。不补这一段，Baseline（3 张全 SH 纹理、
+ * 每点 96 B）与 Ours（1 张 rank 纹理、每点 32 B）的 Prep 差异就会被完全藏掉。
+ *
+ * 顺带把 `__CH7_ARM__` 提前发布 ⇒ HUD 的臂标签与 VRAM 路径从一开始就是"实际生效"的那条。
+ * 抛错照常向上冒（调用方已有统一收口：错误横幅 + 停帧，不会黑屏无提示）。
+ */
+function primeFirstFrame(): void {
+    const t0 = performance.now();
+    try {
+        renderer.render(scene, camera);
+    } finally {
+        prepUploadMs = performance.now() - t0;
+    }
 }
 
 const fmtMs = (v: number | undefined) => (v === undefined || !Number.isFinite(v) ? "-" : v.toFixed(2));
@@ -577,6 +706,8 @@ function resetScene() {
     }
     firstFrameStart = null;
     firstFrameLogged = false;
+    // [HUD 2026-12-03] 本轮还没跑首帧 ⇒ 上传耗时必须重置（否则 HUD 会显示上一轮的 upload 值）
+    prepUploadMs = -1;
     // [HUD 2026-12-03] 停帧/换场景后，滑动窗口里的旧帧间隔不再代表当前负载 ⇒ 清空（否则切场景后
     //   第一次平均会把"上一轮的最后一帧 → 本轮第一帧"那段空档算进去）。
     fpsWindow.length = 0;
@@ -654,8 +785,13 @@ function adjustPixelRatio() {
  *     · 其 note 明确：position/rotation 与 gsplat.js 的 `CameraData.update` 同构，可直接套用
  *   开关：`?cam=flux`（默认）/ `?cam=fluxcam:N`（它第 N 个硬编码镜头）/ `?cam=auto`（回退旧的自适应取景）
  *   资产缺失或解析失败 ⇒ 静默保持原行为（不 alert，避免打扰演示）。
+ *
+ * @param syncControls 是否把新机位同步给 OrbitControls（缺省 `true`）。
+ *   **基准测速期间必须传 `false`**：`controls.update()` 是**阻尼插值**（`OrbitControls.ts:222-238`，
+ *   `dampening = 0.12` ⇒ ~40 帧才收敛），会立刻把相机拉回内部状态并在此后约 1 秒内持续漂移
+ *   ⇒ 被测到的就不是"同一个标准机位"了。测速期间 rAF 已停，没人调 `controls.update()`，相机就是静止的。
  */
-async function applyFluxCameraDefault(): Promise<void> {
+async function applyFluxCameraDefault(syncControls = true): Promise<void> {
     const q = new URLSearchParams(location.search);
     const mode = (q.get("cam") || "flux").toLowerCase();
     if (mode === "auto" || mode === "off" || mode === "ours") return;
@@ -696,13 +832,15 @@ async function applyFluxCameraDefault(): Promise<void> {
         }
         camera.update();
 
-        // 【关键】OrbitControls 每帧都会 `lookAt(target)` ⇒ 不设 target 的话朝向会立刻被改回旧值。
+        // 【关键】OrbitControls 每帧都会用内部 (alpha, beta, radius, target) 重算相机位姿
+        //   （`OrbitControls.ts:222-238`）⇒ 只改 `camera.position` 会被下一帧覆盖。
         // Flux 的 default_view 看向**原点**（用它的 view_matrix 反解目标点 ≈ (0,0,0)：p + Rᵗ·t ≈ 0），
-        // 所以把 target 放到原点：既保住朝向，也让后续拖拽/阻尼从正确状态开始。
+        // 所以把 target 放到原点：既保住朝向，也让后续拖拽/阻尼绕场景中心转。
+        // 【注意】必须走 `controls.setCameraTarget()`：它同时算出 desiredRadius/alpha/beta；
+        //   而直接给 `controls.target` 赋一个属性是**无效**的（那只是闭包外的影子字段，没有代码读它）。
         // `?cam=nolookat` 跳过这一步（只保留纯四元数朝向），用于 A/B 对比。
-        if (mode !== "nolookat" && controls) {
-            const oc = controls as unknown as { target: SPLAT.Vector3 };
-            oc.target = new SPLAT.Vector3(0, 0, 0);
+        if (syncControls && mode !== "nolookat" && controls) {
+            controls.setCameraTarget(new SPLAT.Vector3(0, 0, 0));
             controls.update();
         }
         console.info(
@@ -727,11 +865,12 @@ async function loadFromUrl(url: string) {
         await SPLAT.PLYLoader.LoadAsync(url, scene, (progress) => {
             progressIndicator.value = progress * 100;
         });
-        // [HUD 2026-12-03] 数据已就绪 ⇒ 用 PLYLoader 发布的真实统计刷新面板（Model / Prep / VRAM）
-        updateModelInfo();
         adjustPixelRatio();
         applySceneTweaks();
         await applyFluxCameraDefault();
+        // [HUD 2026-12-03] 首帧提前跑一次：把"建 RenderData + 创建/上传全部纹理 + 编译 program"
+        //   的真实耗时计入 Prep，并让 `__CH7_ARM__` 立刻发布（臂标签/VRAM 路径从第一秒起就是实际生效的）。
+        primeFirstFrame();
     } catch (err) {
         console.error("Failed to load scene:", err);
         // [2026-10-13] 不再用阻塞式 `alert`：它会把页面留在"停帧 + 黑屏"状态且手机端难取证。
@@ -751,6 +890,9 @@ async function loadFromUrl(url: string) {
         hideProgress();
         dropZone.style.display = "none";
         logLowRankSelfCheck();
+        // [HUD 2026-12-03] 成败都刷新面板：数值全部来自运行态（真实点数 / 已分配纹理 / 已发布的臂），
+        //   加载失败时也能看到"卡在哪一段"（Prep 的某一段会明显偏大或缺失）。
+        updateModelInfo();
         // [MEMFIX 2026-12-03] 唯一的例外是"内存/显存已分配失败"：此时场景为空，起 RAF 只会继续申请/持有
         //   资源，画面依旧是黑的；停在"错误横幅（可点重载）"上更有用。
         if (!oomFailure) startLoop();
@@ -769,8 +911,11 @@ async function loadFile(file: File) {
         await SPLAT.PLYLoader.LoadFromFileAsync(file, scene, (progress) => {
             progressIndicator.value = progress * 100;
         });
-        // [HUD 2026-12-03] 本地文件同样用真实统计刷新面板
-        updateModelInfo();
+        adjustPixelRatio();
+        applySceneTweaks();
+        await applyFluxCameraDefault();
+        // [HUD 2026-12-03] 与 loadFromUrl 同一条路径：首帧提前跑一次，把纹理创建/上传计入 Prep
+        primeFirstFrame();
     } catch (err) {
         console.error("Failed to load file:", err);
         const detail = err instanceof Error ? err.message : String(err);
@@ -784,16 +929,16 @@ async function loadFile(file: File) {
             oomFailure,
         );
         hideProgress();
+        // [HUD 2026-12-03] 失败也刷新面板（点数/已分配纹理/已发布的臂都是运行态真值）
+        updateModelInfo();
         // [2026-10-13] 失败也别把渲染循环停死（否则表现为永久黑屏）
         // [MEMFIX 2026-12-03] "分配失败"例外：场景为空，起 RAF 只会继续持有资源。
         if (!oomFailure) startLoop();
         return;
     }
 
-    adjustPixelRatio();
-    applySceneTweaks();
-    await applyFluxCameraDefault();
     logLowRankSelfCheck();
+    updateModelInfo(); // [HUD 2026-12-03] 与 loadFromUrl 同一口径（数值全部来自运行态）
     startLoop(); // [2026-10-13] 数据齐了才开始渲染（否则 ?lr=1 会每帧抛错、全黑）
     logLoadDiag(file.name);
     hideProgress();
@@ -1016,47 +1161,54 @@ function navigateWithTeardown(url: string, replace = false): void {
 }
 
 // ============================================================================================
-// [2026-12-03] 三级质量档（论文 §5.4.4「管线开关阶梯」）
+// [2026-12-03] 两种部署模式（论文最终对比：Baseline vs Ours）
 // ============================================================================================
 /**
- * 三档 = 论文臂表里连续的三行（`docs/thesis/ch7_stage2_o1.md` §2），按钮文案与臂名逐字对应：
+ * 两档 = 论文最终报告里的那两个状态：基线臂 `base`（**不传任何开关**）+ 报数臂 FINAL
+ * （`docs/thesis/ch7_stage2_o1.md` §2 表第 6 行 `lr+notx+nocolortx`）：
  *
- *   ① Baseline Vert    level=0  不注入任何臂参数 ⇒ 顶点着色器逐点求 SH（历史基线臂 `base`）
- *   ② Expand Ablation  level=1  `shcache=frag&notx=1&nocolortx=1` ⇒ 片元生产遍 + **全 SH 展开**
- *   ③ Ours (LR-7)      level=2  `shcache=frag&lr=1&notx=1&nocolortx=1` ⇒ 片元生产遍 + 低秩 rank=7
+ *   ① Baseline    `tier=base`  **不注入任何臂参数** ⇒ 顶点着色器逐点求 SH（历史基线臂 `base`）；
+ *                              加载期在 CPU 侧把低秩系数 `C@B` 展开成 45 维，上传 3 张全 SH 纹理
+ *                              （96 B/点）⇒ Prep 更长、显存 136 B/点。
+ *   ② Ours (LR-7) `tier=ours`  `shcache=frag&lr=1&notx=1&nocolortx=1` ⇒ 片元生产遍 + 低秩 rank=7；
+ *                              零展开直传（rank 纹理 32 B/点 + RGBA16F 颜色缓存 8 B/点）
+ *                              ⇒ Prep 更短、显存 80 B/点。这就是论文报数臂 FINAL。
  *
- * [2026-12-03 校准] 参数串与仓库里的**规范臂串逐字一致**（不再自创写法）：
- *   · ② = `docs/thesis/ch7_stage2_o1.md` §2 第 4 行 `frag+notx+nocolortx` = `&shcache=frag&notx=1&nocolortx=1`，
- *     与 `tools/ch7/ch7_color_gate.ps1` 的 `fragboth` 逐字相同；**不带 `lr`**（`lr=0` 与不写在
- *     `RenderProgram.ts:167` 的 `=== "1"` 判据下完全等价，但会让链接无法与规范臂串逐字对拷）。
- *   · ③ = 论文报数臂 FINAL `&shcache=frag&lr=1&notx=1&nocolortx=1`
- *     （`ch7_stage2_o1.md` §2 第 6 行、`ch7_color_gate.ps1` 的 `lrboth`、`ch7_c_links_final.py:23`、
- *     `ch7_offscreen_batch_20261008.md` §7、`ch7_strip_ct_ablation.md` §"部署臂（FINAL）完整口径"）。
- *   · `notx=1` 属于规范臂（不是可选加速），带运行期自证"单对象"：多对象场景会被判
- *     `+notx-rejected` 并作废该轮（`RenderProgram.ts:1774-1784`）。
- * ②→③ 只差 `lr` 一个开关（这正是论文里"低秩展开 vs 全 SH 展开"的消融对，唯一变量）；
- * ①→② 换的是整条 SH 求值路径（顶点着色器逐点 → 片元生产遍一次算完 + `notx` 把 M 提到 uniform）。
+ * 中间消融态 `Expand`（`frag+notx+nocolortx`，片元生产遍 + 全 SH 展开）**已从演示页移除**：
+ * 本页只做论文的最终对比；消融阶梯仍在 bench 的臂表与报告里（同一张表的第 4 行），
+ * 命令行链接显式写那一串参数照样能跑（head 脚本对"调用方自拼的臂参数"一律不动）。
  *
- * **为什么点一下必须重载页面**：`LR_ENABLED`（`RenderProgram.ts:165`）、`NOTX_ENABLED`、
- * `NOCTX_ENABLED`、`LOW_RANK_RENDER_ENABLED`（`PLYLoader.ts:29`）全是**模块级 const**，在 import
- * 那一刻就固化；解码路径（低秩是否做 `C@B` 重建、是否产出 3 张全 SH 纹理）也在加载时定死
+ * **为什么点一下必须整页重载**：`LR_ENABLED`（`RenderProgram.ts:165`）、`NOTX_ENABLED`、`NOCTX_ENABLED`、
+ * `LOW_RANK_RENDER_ENABLED`（`PLYLoader.ts:29`）全是**模块级 const**，在 import 那一刻就固化；
+ * 解码路径（低秩是否做 `C@B` 重建、是否产出 3 张全 SH 纹理）也在加载时定死
  * ⇒ 运行期改不了，只能改 URL 后重载。`scene=` 等其余参数原样保留（`new URL(location.href)` 起手）。
  */
-const TIER_NAMES = ["Baseline Vert", "Expand Ablation", "Ours (LR-7)"] as const;
-const TIER_PREFIX = ["①", "②", "③"] as const;
+const TIER_NAMES = ["Baseline", "Ours (LR-7)"] as const;
+const TIER_PREFIX = ["①", "②"] as const;
+/** URL 里 `tier=` 的取值（与 `index.html` 的 head 脚本同一套字面量）。 */
+const TIER_SLUG = ["base", "ours"] as const;
 
-/** 每一档要写入 / 删除（`null`）的 URL 参数；`level` 本身由调用方统一写。 */
+/** 每一档要写入 / 删除（`null`）的 URL 参数（`tier` 也在这里给出，避免两处各写一份）。 */
 function tierUrlParams(level: number): Record<string, string | null> {
     if (level === 0) {
         // 基线臂：一条臂参数都不注入。`lr` 也一并删掉（留着 `lr=0` 虽等价，但会让
         // `__CH7_ARM__.switches` 出现一个不属于该臂的开关，报告核对时会误导）。
-        return { shcache: null, lr: null, notx: null, nocolortx: null, arm: null };
+        return {
+            tier: TIER_SLUG[0],
+            level: null,
+            shcache: null,
+            lr: null,
+            notx: null,
+            nocolortx: null,
+            arm: null,
+        };
     }
-    // ②③ 都以片元生产遍为前提（低秩 rank 纹理与共享基 UBO 只在那一遍里上传/绑定）
+    // ② 以片元生产遍为前提（低秩 rank 纹理与共享基 UBO 只在那一遍里上传/绑定）
     return {
+        tier: TIER_SLUG[1],
+        level: null,
         shcache: "frag",
-        // ② 是 `frag+notx+nocolortx`：规范臂串里**没有** `lr`（`lr=0` 与不写等价，见上）
-        lr: level === 2 ? "1" : null,
+        lr: "1",
         notx: "1",
         nocolortx: "1",
         arm: null,
@@ -1065,26 +1217,33 @@ function tierUrlParams(level: number): Record<string, string | null> {
 
 /**
  * 判定"当前页面实际处在哪一档"。
- * 优先信 `level=`（`index.html` 的 head 脚本会把三档参数写全，见那里的注释）；
- * 手工拼的臂链接（显式 `?shcache=…&lr=…`，head 脚本不覆盖）则按参数反推，
- * 保证按钮高亮与 `__CH7_ARM__.arm` 说的是同一件事。
- * `lr` 的判据与 `RenderProgram.ts:167` 同源（`=== "1"`）⇒ 显式 `lr=0` / 不写 `lr` 都落到 ②。
+ * 优先信 `tier=`（`index.html` 的 head 脚本会把它写全）；手工拼的臂链接（显式 `?shcache=…&lr=…`，
+ * head 脚本不覆盖）则按参数反推，保证按钮高亮与 `__CH7_ARM__.arm` 说的是同一件事。
+ * `lr` 的判据与 `RenderProgram.ts:167` 同源（`=== "1"`）。
  */
-function detectTierLevel(): 0 | 1 | 2 {
+function detectTierLevel(): 0 | 1 {
     const q = new URLSearchParams(location.search);
+    const tier = (q.get("tier") || "").toLowerCase();
+    if (tier === "base" || tier === "baseline") return 0;
+    if (tier === "ours" || tier === "lr") return 1;
+    // 旧链接（三级档时代）兼容：level=0 ⇒ ①；level≥1 ⇒ ②；arm=base|off ⇒ ①
     const lv = parseInt(q.get("level") || "", 10);
-    if (lv === 0 || lv === 1 || lv === 2) return lv as 0 | 1 | 2;
-    if (q.get("shcache") !== "frag") return 0; // 没有片元生产遍 ⇒ 顶点路径 = 基线档
-    return q.get("lr") === "1" ? 2 : 1;
+    if (lv === 0) return 0;
+    if (q.get("shcache") === "frag") return 1;
+    const arm = (q.get("arm") || "").toLowerCase();
+    if (arm === "base" || arm === "off") return 0;
+    return 1; // 缺省 = 论文报数臂
 }
 
 /** 当前生效的臂（`__CH7_ARM__` 由 RenderProgram 在首帧发布）+ 档位，写到面板上。 */
 function refreshArmLine(): void {
-    const arm = (window as unknown as { __CH7_ARM__?: { arm: string; switches: string } }).__CH7_ARM__;
+    const arm = currentArmInfo();
     const level = detectTierLevel();
     const tier = `${TIER_PREFIX[level]} ${TIER_NAMES[level]}`;
-    hudArmLine.textContent = arm ? `Arm: ${arm.arm} · level=${level} (${tier})` : `Arm: -- (level=${level})`;
+    hudArmLine.textContent = arm ? `Arm: ${arm.arm} · ${tier}` : `Arm: -- · ${tier}`;
     if (arm) hudArmLine.title = arm.switches;
+    // 臂一变 ⇒ VRAM 走哪条路径也可能变（低秩 rank vs 全 SH、是否带 RGBA16F 颜色缓存）⇒ 一起刷新
+    if (vramTotalBytes > 0) refreshVram();
 }
 
 /** 按钮文案 / 高亮 / 可用性：当前档禁用（再点一次只是重载同一份配置）。 */
@@ -1095,12 +1254,13 @@ function refreshTierButtons(): void {
         const isActive = lv === active;
         btn.classList.toggle("active", isActive);
         btn.disabled = isActive || benchRunning || leavingPage;
-        const params = tierUrlParams(lv);
-        const spec = Object.entries(params)
+        const spec = Object.entries(tierUrlParams(lv))
+            .filter(([k]) => k !== "tier")
             .map(([k, v]) => (v === null ? `删 ${k}` : `${k}=${v}`))
             .join(" ");
         btn.title =
-            `level=${lv} · ${TIER_NAMES[lv] ?? "?"}\n${lv === 0 ? "（基线臂：不注入任何臂参数，顶点着色器逐点算 SH）" : spec}` +
+            `${TIER_NAMES[lv] ?? `level=${lv}`}（tier=${TIER_SLUG[lv] ?? "?"}）\n` +
+            `${lv === 0 ? "（基线臂：不注入任何臂参数，顶点着色器逐点算 SH，GPU 侧 3 张全 SH 纹理）" : spec}` +
             `\n点击 = 释放显存后整页重载（scene 等其余参数原样保留）`;
     }
 }
@@ -1110,7 +1270,6 @@ function switchTier(level: number): void {
     if (leavingPage || benchRunning) return;
     if (level === detectTierLevel()) return;
     const u = new URL(location.href);
-    u.searchParams.set("level", String(level));
     for (const [k, v] of Object.entries(tierUrlParams(level))) {
         if (v === null) u.searchParams.delete(k);
         else u.searchParams.set(k, v);
@@ -1119,7 +1278,7 @@ function switchTier(level: number): void {
     //   （旧文档的解码数组 + GL 纹理与新文档同时存活）。详见 navigateWithTeardown 的注释。
     for (const btn of hudTierButtons) btn.disabled = true;
     hudBenchBtn.disabled = true;
-    console.info(`[tier] 切到 ${TIER_NAMES[level]}（level=${level}）⇒ ${u.toString()}`);
+    console.info(`[tier] 切到 ${TIER_NAMES[level]}（tier=${TIER_SLUG[level]}）⇒ ${u.toString()}`);
     navigateWithTeardown(u.toString(), true);
 }
 
@@ -1143,7 +1302,7 @@ function watchArmPublish(deadlineMs = 20000): void {
 }
 
 /**
- * 绑定三档按钮 + ⚡ 离屏吞吐按钮。尽早调用（`main()` 里）：加载中 / 加载失败时也能点，
+ * 绑定两档模式按钮 + ⚡ 离屏吞吐按钮。尽早调用（`main()` 里）：加载中 / 加载失败时也能点，
  * 切档本身就是"换个配置重载"，不依赖当前场景是否加载成功。
  */
 function setupTierSwitch(): void {
@@ -1161,7 +1320,7 @@ function setupTierSwitch(): void {
     watchArmPublish();
     updateBenchLine(
         `Bench: 未运行（点 ⚡ 跑 ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏吞吐：` +
-            `${OFFSCREEN_DEFAULTS.warmupFrames} 预热 + ${OFFSCREEN_DEFAULTS.numRuns}×${OFFSCREEN_DEFAULTS.framesPerRun} 帧；` +
+            `${DEMO_BENCH_DEFAULTS.warmupFrames} 预热 + ${DEMO_BENCH_DEFAULTS.numRuns}×${DEMO_BENCH_DEFAULTS.framesPerRun} 帧；` +
             `当前 ${TIER_PREFIX[active]} ${TIER_NAMES[active]}）`,
     );
 }
@@ -1184,26 +1343,74 @@ function setupTierSwitch(): void {
  *      （`bench-measure.ts:624-628`），`beforeFrame` / `afterFrame` 与它**在同一次同步迭代里**；
  *      宏任务让出只发生在 `i % tickEvery === 0`（`bench-offscreen.ts:519/548`），缺省 16 帧一次。
  *      ⇒ 不存在"每帧过一次 MessageChannel / 等 Fence Gate"的拆流水线问题；本页与它逐字同构。
- *   ② 预热/批数/帧数 —— 用 `OFFSCREEN_DEFAULTS`（warmup 90 / runs 5 / frames 300，`bench-shared.ts:486`）。
- *      旧的 20/3×20 只有论文协议的 1/15 采样量，桌面同臂漂移（仓库实测 620 vs 368，见
- *      `docs/thesis/ch7_desktop_investigation_status.md` §30）足以把档位差完全抹平。
+ *   ② 预热/批数/帧数 —— **用本页自己的移动端短促协议** `DEMO_BENCH_DEFAULTS`（20 + 5×20 = 120 帧），
+ *      与 `docs/thesis/ch7_stage2_o1_report.md` / `ch7_offscreen_batch_20261008.md` 的手机实测口径一致。
+ *      **不再用 `OFFSCREEN_DEFAULTS`（90 + 5×300 = 1590 帧）**：手机上连续满载十几秒必然 SoC 热降频，
+ *      第二档的读数会被降频而不是算法差异决定（用户还要多等十几秒）。URL 显式给
+ *      `?warmup= / ?frames= / ?runs=` 时**一律尊重**（命令行做长测就用它覆盖）。
  *   ③ 同步策略 —— `resolveOffscreenSyncMode(offscreenSyncMode(), timer.supported)`，与
- *      `BenchCase.enableOffscreenTarget()`（`bench-measure.ts:484-500`）同一条回落链；
- *      `timingEndAfterDrain` 只在 `batch` 且 `?twindow=drain`（缺省）时打开，与 `bench-measure.ts:600-612` 一致。
+ *      `BenchCase.enableOffscreenTarget()`（`bench-measure.ts:484-500`）同一条回落链：
+ *      请求 `gputimer`（缺省）⇒ 桌面有 `EXT_disjoint_timer_query_webgl2` 时同时拿到真实 GPU 耗时
+ *      与墙钟耗时；移动端没有该扩展 ⇒ 自动回落 `batch`（逐帧零同步 + run 末一次 `finish()` + 1×1
+ *      `readPixels`），且 `timingEndAfterDrain = true`（缺省 `?twindow=drain`）把排空耗时算进该批
+ *      墙钟区间 ⇒ `fps = 帧数 / 该批真实耗时`。
  *   ④ 驱动 —— `throughputDriver()`；本页没有 `benchmode=`，缺省会是 `raf`（在屏口径），
  *      因此这里显式落到 `msgchannel`（离屏协议口径），`?driver=` 可覆盖。
  *
- * ## 相机 / 焦距 / 分辨率：与 `cam=flux&res=1600x1063` **逐字同参**
- * 这是"三档读数不可比"的第二个真因（详见 `runOffscreenBenchmark` 里的长注释）：
- *   bench 的 `cam=flux` 是 `camera.data.fx = asset.focal_px`（**1159.588，不随画布缩放**，
- *   `bench-measure.ts:1539-1540`），而演示页的交互视口把焦距按 `canvasW/1959` 缩放过
- *   （`applyFluxCameraDefault`），若基准期间再按 `1600/savedW` 缩一次，得到 fx=947.2 ⇒ 水平 FOV 80.4°，
- *   而 bench 是 69.2° ⇒ 取景/像素负载都不同。所以基准期间**把 fx/fy 钉成 focal_px**。
+ * ## 相机 / 焦距 / 分辨率：与 `cam=flux&res=1600x1063` **逐字同参**，且**机位也锁死**
+ *   · 焦距：bench 的 `cam=flux` 是 `camera.data.fx = asset.focal_px`（**1159.588，不随画布缩放**，
+ *     `bench-measure.ts:1539-1540`），而演示页的交互视口把焦距按 `canvasW/1959` 缩放过
+ *     （`applyFluxCameraDefault`），若基准期间再按 `1600/savedW` 缩一次会得到 fx=947.2 ⇒ 水平 FOV 80.4°，
+ *     而 bench 是 69.2° ⇒ 取景/像素负载都不同。所以基准期间**把 fx/fy 钉成 focal_px**。
+ *   · 机位：点击 ⚡ 时**自动把相机对齐到场景默认基准机位**（`applyFluxCameraDefault`），
+ *     测完在 `finally` 里完整恢复用户原先的交互视角 / 焦距 / 画布尺寸 ⇒ 即使刚才用手指拖拽过画面，
+ *     `Baseline` 与 `Ours` 测到的也是 100% 相同的标准视角。
+ *     `?benchpose=current` 可关掉这一条（就用当前视角测，仅用于调试）。
  *
- * URL 可覆盖：`?warmup= / ?frames= / ?runs= / ?tickevery= / ?sync= / ?fences= / ?twindow= / ?driver= / ?benchfocal=`。
+ * URL 可覆盖：`?warmup= / ?frames= / ?runs= / ?tickevery= / ?sync= / ?fences= / ?twindow= / ?driver= /
+ *             ?benchfocal= / ?benchpose=`。
  */
 const BENCH_TARGET_W = 1600;
 const BENCH_TARGET_H = 1063;
+/**
+ * **演示页的离屏协议缺省值 = 移动端短促协议**（20 预热 + 5 批 × 20 帧 = 120 帧）。
+ *
+ * 出处：`docs/thesis/ch7_stage2_o1_report.md` 与 `docs/thesis/ch7_offscreen_batch_20261008.md` 的
+ * 手机实测都按 `warmup=20&frames=20&runs=5&tickevery=16` 跑（整轮约 1.5~2 秒）。
+ * 为什么不沿用 `bench-shared.OFFSCREEN_DEFAULTS` 的 90 + 5×300：1590 帧在手机上要满载十几秒，
+ * SoC 必然进入热降频区，第二档的读数会被降频而不是算法差异决定。桌面要长测请用 URL 显式覆盖。
+ */
+const DEMO_BENCH_DEFAULTS = {
+    warmupFrames: 20,
+    numRuns: 5,
+    framesPerRun: 20,
+    tickEvery: 16,
+} as const;
+
+/** 预热帧数：`?warmup=` 优先，否则 `DEMO_BENCH_DEFAULTS.warmupFrames`。 */
+function benchWarmupFrames(): number {
+    const n = parseInt(benchParam("warmup", String(DEMO_BENCH_DEFAULTS.warmupFrames)), 10);
+    return Number.isFinite(n) && n >= 0 ? n : DEMO_BENCH_DEFAULTS.warmupFrames;
+}
+/** 每批帧数：`?frames=` 优先，否则 `DEMO_BENCH_DEFAULTS.framesPerRun`（与 bench 同名参数同义）。 */
+function benchFramesPerRun(): number {
+    const n = parseInt(benchParam("frames", String(DEMO_BENCH_DEFAULTS.framesPerRun)), 10);
+    return Number.isFinite(n) && n >= 1 ? n : DEMO_BENCH_DEFAULTS.framesPerRun;
+}
+/** 批数：`?runs=` 优先，否则 `DEMO_BENCH_DEFAULTS.numRuns`。 */
+function benchRunCount(): number {
+    const n = parseInt(benchParam("runs", String(DEMO_BENCH_DEFAULTS.numRuns)), 10);
+    return Number.isFinite(n) && n >= 1 ? n : DEMO_BENCH_DEFAULTS.numRuns;
+}
+/** 宏任务让出频率：`?tickevery=` 优先，否则 16（与 bench 同缺省，见 `offscreenTickEvery` 的实测说明）。 */
+function benchTickEvery(): number {
+    const n = parseInt(benchParam("tickevery", String(DEMO_BENCH_DEFAULTS.tickEvery)), 10);
+    return Number.isFinite(n) && n >= 1 ? n : DEMO_BENCH_DEFAULTS.tickEvery;
+}
+/** 本轮协议的总帧数（预热 + 全部批），用于进度回显与现场签名。 */
+function benchTotalFrames(): number {
+    return benchWarmupFrames() + benchRunCount() * benchFramesPerRun();
+}
 /**
  * `bench/data/bench-flux-camera.json` 的 `focal_px`（Flux 原代码的像素焦距）。
  * bench 的 `cam=flux` 把它**原样**写进 `camera.data.fx/fy`（`bench-measure.ts:1539`），
@@ -1234,18 +1441,21 @@ function benchGateSample(gate: NonBlockingFrameGate): OffscreenGateSample {
 }
 
 /**
- * 结果 → 面板文字（**两个口径同时给**，不二选一）。
+ * 结果 → 面板文字。
  *
- * 为什么必须同时显示：`OffscreenGpuTimer.begin()/end()`（`OffscreenBenchTarget.ts:259/291`）由
+ * **有 GPU 计时**（桌面，`EXT_disjoint_timer_query_webgl2`）：`GPU FPS` 与 `Wall FPS` 双行都给。
+ * 为什么必须两个都给：`OffscreenGpuTimer.begin()/end()`（`OffscreenBenchTarget.ts:259/291`）由
  * `gate.beginFrame()/afterFrame()`（同文件 783/826）包在 **`renderer.render()` 的前后** ⇒ 它量的是
- * "这一帧在 GPU 上真正执行了多少毫秒"，**含 `shcache=frag` 的生产遍 + FBO 切换 + 主 pass**。
+ * "这一帧在 GPU 上真正执行了多少毫秒"，**含 `shcache=frag` 的生产遍 + FBO 切换 + 主 pass**；
  * 而墙钟口径在 `gputimer` 模式下只量到 CPU 提交速率（本环境 `finish()`/`clientWaitSync` 都不阻塞，
- * 实测会出现 37k–67k FPS 这种物理上不可能的数），在 `batch` 模式下则把 run 末一次排空算进窗口。
- * 两个口径在"双 pass + FBO 切换"的档位（②③）上**必然不同**，只报一个就无法判断差异来自哪一侧。
+ * 实测会出现 37k–67k FPS 这种物理上不可能的数）⇒ 两个数说的是两件事，只报一个无法判断差异来自哪侧。
+ *
+ * **无 GPU 计时**（移动端回落 `batch`）：只有墙钟口径，就**只输出一行干净的
+ * `Bench FPS: X ± Y (Z ms/帧)`** + 每批明细 —— 不留一行永远显示 `-` 的空 GPU 行。
  */
 function formatBenchOutcome(o: OffscreenProtocolResult, syncLabel: string, extra: string): string {
     const level = detectTierLevel();
-    const arm = (window as unknown as { __CH7_ARM__?: { arm: string } }).__CH7_ARM__;
+    const arm = currentArmInfo();
     const fps = (v: number | undefined): string => (v !== undefined && Number.isFinite(v) ? v.toFixed(1) : "-");
     const ms = (v: number | undefined): string => (v !== undefined && Number.isFinite(v) ? v.toFixed(2) : "-");
     // 【注意】内核的 `result.fps` 是**主指标**（有 GPU 样本时就是 GPU 口径，见 `bench-offscreen.ts:637-649`），
@@ -1254,24 +1464,33 @@ function formatBenchOutcome(o: OffscreenProtocolResult, syncLabel: string, extra
     const wallMs = wall.mean > 0 ? 1000 / wall.mean : undefined;
     const gpuMean = o.gpuFps.n > 0 ? o.gpuFps.mean : undefined;
     const head =
-        `Bench: ${TIER_PREFIX[level]} ${TIER_NAMES[level]} · arm=${arm?.arm ?? "?"} · level=${level}` +
+        `Bench: ${TIER_PREFIX[level]} ${TIER_NAMES[level]} · arm=${arm?.arm ?? "?"}` +
         ` · ${o.warmupFrames} 预热 + ${o.runs.length}×${o.framesPerRun} 帧 · ${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏`;
-    const wallLine =
-        `\n  Wall FPS ${fps(wall.mean)} ±${fps(wall.std)}  (${ms(wallMs)} ms/帧)` +
-        `   每批 ${o.runs.map((r) => r.fps.toFixed(0)).join(" / ")}`;
-    const gpuLine =
-        `\n  GPU  FPS ${fps(gpuMean)} ±${fps(o.gpuFps.std)}  (${ms(o.gpuMsMedian)} ms/帧)` +
-        `   每批 ${o.runs.map((r) => (r.gpuFps !== undefined ? r.gpuFps.toFixed(0) : "-")).join(" / ")}`;
     const ctx =
         `\n  口径=${o.fpsSource} · 同步=${syncLabel}${o.driverCapped ? "(贴驱动地板)" : ""}` +
         ` · GPU 样本 ${o.gpuSamples}/${o.gpuMisses} · 栅栏 ${o.fencesMax}/${o.fencesLimit}` +
         ` · 让出 ${o.tickEvery} 帧/次 (${ms(o.tickMsMedian)} ms)${extra}`;
+    const tail = o.plausible ? "" : `\n  ⚠ ${o.implausibleReason || o.note}`;
+
+    if (gpuMean === undefined) {
+        // 移动端 batch 回落：只有墙钟口径 ⇒ 单行干净输出（不留空的 GPU 行）
+        const meanMs = o.fps.mean > 0 ? 1000 / o.fps.mean : undefined;
+        return (
+            head +
+            `\n  Bench FPS: ${fps(o.fps.mean)} ±${fps(o.fps.std)} (${ms(meanMs)} ms/帧)` +
+            `   每批 ${o.runs.map((r) => r.fps.toFixed(0)).join(" / ")}` +
+            ctx +
+            tail
+        );
+    }
     return (
         head +
-        wallLine +
-        gpuLine +
+        `\n  GPU  FPS ${fps(gpuMean)} ±${fps(o.gpuFps.std)} (${ms(o.gpuMsMedian)} ms/帧)` +
+        `   每批 ${o.runs.map((r) => (r.gpuFps !== undefined ? r.gpuFps.toFixed(0) : "-")).join(" / ")}` +
+        `\n  Wall FPS ${fps(wall.mean)} ±${fps(wall.std)} (${ms(wallMs)} ms/帧)` +
+        `   每批 ${o.runs.map((r) => r.fps.toFixed(0)).join(" / ")}` +
         ctx +
-        (o.plausible ? "" : `\n  ⚠ ${o.implausibleReason || o.note}`)
+        tail
     );
 }
 
@@ -1284,7 +1503,7 @@ function formatBenchOutcome(o: OffscreenProtocolResult, syncLabel: string, extra
  *     片元生产遍 + 主 pass；`WebGLRenderer.render()` 在有离屏目标时自己 bind/unbind，见 `WebGLRenderer.ts:126-134`）；
  *   · `afterFrame` → `gate.afterFrame()`：`gputimer` 下 `timer.end()` + `collect()`；`batch` 下**什么都不做**；
  *   · `endRun` → `gate.drainAll()` + `timer.waitForPending()`：只在批末（计时区间之外）排空一次；
- *   · `tickEveryFrames` → `offscreenTickEvery()`（缺省 16）：宏任务让出频率与 bench 同源。
+ *   · `tickEveryFrames` → `benchTickEvery()`（缺省 16）：宏任务让出频率与 bench 同源。
  *
  * 因此"每帧切宏任务 / 每帧等栅栏"这条怀疑不成立：帧内是纯同步提交，`await` 只发生在每 16 帧
  * （`bench-offscreen.ts:519` 预热、`:548` 计帧窗口，两处判据完全一样）。
@@ -1295,9 +1514,10 @@ async function runBenchProtocol(
     mode: "each" | "fence" | "gputimer" | "batch" | "none",
     driver: ThroughputDriver,
 ): Promise<OffscreenProtocolResult> {
-    const warmup = offscreenWarmupFrames();
-    const framesPerRun = offscreenFramesPerRun();
-    const runsCount = offscreenRunCount();
+    // 预热/批数/帧数走**本页缺省**（移动端短促协议），URL 显式给了就以 URL 为准
+    const warmup = benchWarmupFrames();
+    const framesPerRun = benchFramesPerRun();
+    const runsCount = benchRunCount();
     updateBenchLine(
         `Bench: 预热 ${warmup} 帧 → ${runsCount}×${framesPerRun} 帧…（${BENCH_TARGET_W}×${BENCH_TARGET_H} 离屏 · ${mode}）`,
     );
@@ -1308,7 +1528,7 @@ async function runBenchProtocol(
         // `batch` 策略：计时终点取在 run 末排空**之后**（否则只量到提交速率）；
         // `?twindow=frame` 可把排空移出窗口（诊断用），判据与 bench 逐字一致。
         timingEndAfterDrain: mode === "batch" && resolveTimingWindowFromUrl().afterDrain,
-        tickEveryFrames: offscreenTickEvery(),
+        tickEveryFrames: benchTickEvery(),
         driver,
         hooks: {
             beforeFrame: () => gate.beginFrame(),
@@ -1333,11 +1553,11 @@ async function runBenchProtocol(
 }
 
 /**
- * 基准现场签名（跨档一致性自检用）。**三档必须完全相同**，否则读数不可横向比较：
+ * 基准现场签名（跨档一致性自检用）。**两档必须完全相同**，否则读数不可横向比较：
  *   · `res` —— 离屏 FBO 与 canvas 后备尺寸（`1600×1063`）；
  *   · `fx`  —— 像素焦距（现在钉成 `focal_px`，与窗口尺寸无关）；
- *   · `pose`—— 机位（默认由 `applyFluxCameraDefault()` 设为 Flux `default_view`，
- *              但用户一旦拖拽/缩放，三档之间就会不同 ⇒ 必须暴露出来）；
+ *   · `pose`—— 机位（缺省由 `applyFluxCameraDefault()` 设为 Flux `default_view`；`?benchpose=current`
+ *              时才会跟随用户视角 ⇒ 那种情况下两档之间就可能不同，必须暴露出来）；
  *   · `scene`/`warmup`/`frames`/`runs` —— 场景与协议参数。
  */
 interface BenchSignature {
@@ -1353,8 +1573,8 @@ interface BenchSignature {
 /**
  * 记录本次现场并与**上一档**（`sessionStorage` 跨整页重载存活）比对，返回一行提示。
  *
- * 为什么需要它：三档之间是**三次独立的整页重载**，窗口尺寸 / 机位 / URL 上的协议参数都可能被改过；
- * 只要其中一项变了，"①③一样、②更慢"这种比较就没有意义。把差异直接写在 `#hud-bench` 上，
+ * 为什么需要它：两档之间是**两次独立的整页重载**，窗口尺寸 / 机位 / URL 上的协议参数都可能被改过；
+ * 只要其中一项变了，横向比较就没有意义。把差异直接写在 `#hud-bench` 上，
  * 比让人肉眼看 URL 可靠（与仓库的"臂标签自证"同一纪律：`__CH7_ARM__` 不信 URL，这里也不信记忆）。
  */
 function checkBenchSignature(cur: BenchSignature): string {
@@ -1404,22 +1624,21 @@ function checkBenchSignature(cur: BenchSignature): string {
  *
  * `__CH7_ARM__` 由 `RenderProgram.publishEffectiveArm()` 按**实际创建成功的 program** 发布
  * （`RenderProgram.ts:1786-1800`：`shCacheActive = this._shCache && this._shCacheProgram !== null`），
- * 因此它能证明"生产遍程序存在且被使用"，而 URL 只能证明"请求了什么"。三档的期望值：
- *   ① `arm=base`；② `arm=frag…`；③ `arm=lr…`；
- * 且都必须 `shfreeze=0` —— 否则生产遍被冻结（`produceNow` 恒 false，`RenderProgram.ts:2950`），
- * ②③ 测到的就变成"主 pass 只读缓存"，与本档定义不符。
+ * 因此它能证明"生产遍程序存在且被使用"，而 URL 只能证明"请求了什么"。两档的期望值：
+ *   ① `arm=base`；② `arm=lr…`；
+ * ② 还必须 `shfreeze=0` —— 否则生产遍被冻结（`produceNow` 恒 false，`RenderProgram.ts:2950`），
+ * 测到的就变成"主 pass 只读缓存"，与该档定义不符。
  */
 function benchArmCheck(): string {
-    const arm = (window as unknown as { __CH7_ARM__?: { arm: string; switches?: string } }).__CH7_ARM__;
+    const arm = currentArmInfo();
     const level = detectTierLevel();
     if (!arm) return "\n  ⚠ 未取到 __CH7_ARM__（首帧还没渲染过？）⇒ 无法确认实际生效的臂";
     const sw = arm.switches ?? "";
     const problems: string[] = [];
     if (level === 0 && arm.arm !== "base") problems.push(`期望 arm=base，实际 ${arm.arm}`);
-    if (level === 1 && !arm.arm.startsWith("frag")) problems.push(`期望 arm=frag…，实际 ${arm.arm}`);
-    if (level === 2 && !arm.arm.startsWith("lr")) problems.push(`期望 arm=lr…，实际 ${arm.arm}`);
-    if (level > 0 && /shfreeze=(?!0\b)\d+/.test(sw)) problems.push(`shfreeze≠0 ⇒ 生产遍被冻结（${sw}）`);
-    if (level > 0 && arm.arm.includes("+notx-rejected")) {
+    if (level === 1 && !arm.arm.startsWith("lr")) problems.push(`期望 arm=lr…，实际 ${arm.arm}`);
+    if (level === 1 && /shfreeze=(?!0\b)\d+/.test(sw)) problems.push(`shfreeze≠0 ⇒ 生产遍被冻结（${sw}）`);
+    if (level === 1 && arm.arm.includes("+notx-rejected")) {
         problems.push("notx 被运行期否决（多对象场景？）⇒ 与规范臂不同");
     }
     return problems.length > 0
@@ -1428,9 +1647,30 @@ function benchArmCheck(): string {
 }
 
 /**
- * ⚡ 按钮入口：**保存现场 → 切基准分辨率/焦距 → 建离屏目标 → 跑协议 → 还原现场**。
+ * 把 OrbitControls 的内部阻尼状态**一步**同步到相机当前位姿。
+ *
+ * 为什么需要：`controls.update()` 每帧按内部 (alpha, beta, radius, target) 重算相机位姿
+ * （`OrbitControls.ts:222-238`）。基准期间我们直接改了 `camera.position/rotation`（并跳过了
+ * `controls.update()`），内部状态还停在测速前的值 ⇒ 恢复后画面会先漂约 1 秒才回到用户视角。
+ * `dampening` 是公开字段，临时置 1 就能让这一次 `update()` 直接落到目标值（= 瞬间收敛）。
+ * 给 `camera.position/rotation` 赋值会触发 `objectChanged` ⇒ `onCameraChange` 已把 desired*
+ * 从相机重算过，所以这一步是**自洽**的（位置不变；朝向按 lookAt 重建，roll 归零 ——
+ * 这与 OrbitControls 平时的行为一致，它本来就不保留 roll）。
+ */
+function snapControlsToCamera(): void {
+    const dampening = controls.dampening;
+    controls.dampening = 1;
+    try {
+        controls.update();
+    } finally {
+        controls.dampening = dampening;
+    }
+}
+
+/**
+ * ⚡ 按钮入口：**保存现场 → 锁基准机位/分辨率/焦距 → 建离屏目标 → 跑协议 → 还原现场**。
  * 还原放在 `finally` 里：即使中途抛错（FBO 不完整、显存不足、上下文丢失），
- * 用户回到交互时分辨率 / DPR / 焦距 / 机位 / RAF 也必须是原来的样子。
+ * 用户回到交互时分辨率 / DPR / 焦距 / 机位 / 控制状态 / RAF 也必须是原来的样子。
  */
 async function runOffscreenBenchmark(): Promise<void> {
     if (benchRunning || leavingPage) return;
@@ -1480,7 +1720,21 @@ async function runOffscreenBenchmark(): Promise<void> {
     try {
         setBenchmarkResolution(BENCH_TARGET_W, BENCH_TARGET_H);
         // ------------------------------------------------------------------------------------
-        // 【关键 3/3】焦距必须与 bench 的 `cam=flux&res=1600x1063` **同参**，不能按画布比例缩。
+        // 【关键 1/3】**机位锁定**：把相机对齐到场景的默认基准机位（Flux `default_view`）。
+        //   为什么：两档是两次独立的整页重载，用户可能刚拖过画面 / 缩放过 ⇒ 两档测的根本不是同一个视角，
+        //   读数再准也不可比。这里在测速期间临时对齐，`finally` 里完整恢复用户原先的视角。
+        //   实现细节：`applyFluxCameraDefault(false)` **不同步 OrbitControls** —— `controls.update()` 是
+        //   阻尼插值（`OrbitControls.ts:222-238`，dampening 0.12 ⇒ ~40 帧），会把相机拉回内部状态并
+        //   持续漂移；测速期间 rAF 已停，没人调 `update()`，相机就静止在标准机位上。
+        //   `?benchpose=current` 关掉这一条（用当前视角测，仅用于调试）。
+        // ------------------------------------------------------------------------------------
+        const poseMode = (benchParam("benchpose", "default") || "default").toLowerCase();
+        const lockPose = poseMode !== "current";
+        if (lockPose) {
+            await applyFluxCameraDefault(false);
+        }
+        // ------------------------------------------------------------------------------------
+        // 【关键 2/3】焦距必须与 bench 的 `cam=flux&res=1600x1063` **同参**，不能按画布比例缩。
         //   代码事实：
         //     · `CameraData.setSize()` 只改投影分母、**不动 fx/fy**（`CameraData.ts:55-59`）；
         //       `fx` 的 setter 会重建投影（同文件 66-71）；
@@ -1490,7 +1744,7 @@ async function runOffscreenBenchmark(): Promise<void> {
         //       `bench-measure.ts:1539-1540`）；配合 `res=1600x1063` ⇒ 水平 FOV ≈ 69.2°。
         //     · 演示页的交互视口把焦距按 `canvasW/1959` 缩放过（`applyFluxCameraDefault`）⇒
         //       这里若再按 `1600/savedW` 缩一次会得到 fx≈947.2（FOV 80.4°）⇒ 取景更宽、像素负载更小，
-        //       与表 5.16 不可并列；而且它随窗口宽度变化（三档之间窗口一变就漂）。
+        //       与表 5.16 不可并列；而且它随窗口宽度变化（两档之间窗口一变就漂）。
         //   ⇒ 默认把 fx/fy 钉成 `focal_px`；`?benchfocal=scale` 保留旧的按比例缩放（仅对照用）。
         // ------------------------------------------------------------------------------------
         const focalMode = (benchParam("benchfocal", "flux") || "flux").toLowerCase();
@@ -1506,28 +1760,29 @@ async function runOffscreenBenchmark(): Promise<void> {
         if (!renderer.createOffscreenTarget(BENCH_TARGET_W, BENCH_TARGET_H)) {
             throw new Error("离屏渲染目标创建失败（FBO 不完整 / 显存不足），详见 console 的 [WebGLRenderer] 一行");
         }
-        // ---- 现场签名自检：三档必须是"同分辨率 + 同焦距 + 同机位 + 同协议参数" ----
+        // ---- 现场签名自检：两档必须是"同分辨率 + 同焦距 + 同机位 + 同协议参数" ----
         signatureNote = checkBenchSignature({
             res: `${BENCH_TARGET_W}x${BENCH_TARGET_H}`,
             fx: benchFocal,
             pose: [camera.position.x, camera.position.y, camera.position.z],
             scene: benchParam("scene", "default"),
-            warmup: offscreenWarmupFrames(),
-            frames: offscreenFramesPerRun(),
-            runs: offscreenRunCount(),
+            warmup: benchWarmupFrames(),
+            frames: benchFramesPerRun(),
+            runs: benchRunCount(),
         });
         console.info(
             `[bench] 现场：res=${BENCH_TARGET_W}x${BENCH_TARGET_H} fx=fy=${benchFocal.toFixed(3)} ` +
                 `fovH=${((2 * Math.atan(BENCH_TARGET_W / 2 / benchFocal) * 180) / Math.PI).toFixed(2)}° ` +
-                `sync=${syncLabel} driver=${driver} tickevery=${offscreenTickEvery()} ` +
-                `${offscreenWarmupFrames()} 预热 + ${offscreenRunCount()}×${offscreenFramesPerRun()} 帧`,
+                `pose=${lockPose ? "flux-default(锁定)" : "current(未锁)"} ` +
+                `sync=${syncLabel} driver=${driver} tickevery=${benchTickEvery()} ` +
+                `${benchWarmupFrames()} 预热 + ${benchRunCount()}×${benchFramesPerRun()} 帧`,
         );
         // ---- 进度回显（协议内核没有逐批回调；用 GPU 计时样本数当"已画帧数"的活体指示）----
-        const totalFrames = offscreenWarmupFrames() + offscreenRunCount() * offscreenFramesPerRun();
+        const totalFrames = benchTotalFrames();
         progressTimer = window.setInterval(() => {
             updateBenchLine(
                 `Bench: 跑协议中… 已出样本 ${timer.samples.length}/${totalFrames}` +
-                    `（${offscreenWarmupFrames()} 预热 + ${offscreenRunCount()}×${offscreenFramesPerRun()} 帧 · ${mode}）`,
+                    `（${benchWarmupFrames()} 预热 + ${benchRunCount()}×${benchFramesPerRun()} 帧 · ${mode}）`,
             );
         }, 500);
         outcome = await runBenchProtocol(gate, timer, mode, driver);
@@ -1536,13 +1791,15 @@ async function runOffscreenBenchmark(): Promise<void> {
         updateBenchLine(`Bench: 失败 — ${err instanceof Error ? err.message : String(err)}`);
     } finally {
         if (progressTimer !== null) window.clearInterval(progressTimer);
-        // ---- 还原现场（顺序：离屏目标 → 焦距/机位 → 自动缩放 → DPR 策略 → RAF）----
+        // ---- 还原现场（顺序：离屏目标 → 焦距/机位 → 控制状态 → 自动缩放 → DPR 策略 → RAF）----
         renderer.disposeOffscreenTarget();
         camera.data.fx = savedFx;
         camera.data.fy = savedFy;
         camera.position = savedPosition;
         camera.rotation = savedRotation;
         camera.update();
+        // 让 OrbitControls 的内部阻尼状态立刻跟到恢复后的视角（否则会漂约 1 秒才回到原位）
+        snapControlsToCamera();
         renderer.enableAutoResize(); // 内部 resize()：此时 pixelRatio 仍是 1
         adjustPixelRatio(); // 按 DPR 策略恢复（与首次加载同一条路径，会再 resize 一次）
         benchRunning = false;
@@ -1574,9 +1831,12 @@ async function runOffscreenBenchmark(): Promise<void> {
         );
         console.info(
             `[bench] gpu_diag: ${outcome.gpuDiag}` +
-                `\n[bench] 三档对比请分别点 ①②③ 后各跑一次（同机同场景；注意热降频，隔几秒再跑第二档）。` +
-                `①③ 相近、② 偏慢在桌面 dGPU 上是**已知结果**（docs/thesis/ch7_desktop_investigation_status.md §30：` +
-                `BASE 471.1 vs FRAG_FULL 368.2；移动端才是 base 58.9 → frag 74.2 → +notx/nocolortx 86 → +lr 98.1）。`,
+                `\n[bench] 两档对比请分别点 ①② 后各跑一次（同机同场景；机位/焦距/分辨率已自动锁定）。` +
+                `缺省协议 = 移动端短促口径 20 预热 + 5×20 帧（约 1.5~2 秒，避免 SoC 热降频）；` +
+                `桌面长测可显式加 ?warmup=90&frames=300&runs=5。` +
+                `\n[bench] 参考量级（docs/thesis/ch7_offscreen_batch_20261008.md §117 / ` +
+                `ch7_desktop_investigation_status.md §30）：移动端 base 58.9 → frag 74.2 → +notx/nocolortx 86 ` +
+                `→ +lr 98.1 FPS；桌面 dGPU 上 BASE 471.1 vs FRAG_FULL 368.2 属已知结果。`,
         );
     }
 }
