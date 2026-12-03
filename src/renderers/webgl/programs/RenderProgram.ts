@@ -3445,21 +3445,30 @@ class RenderProgram extends ShaderProgram {
         };
 
         this._dispose = () => {
-            if (!this._scene || !this._camera || !this.renderData) {
-                console.error("Cannot dispose without scene and camera");
-                return;
-            }
-
-            this._scene.removeEventListener("objectAdded", handleObjectAdded);
-            this._scene.removeEventListener("objectRemoved", handleObjectRemoved);
-            for (const object of this._scene.objects) {
-                if (object instanceof Splat) {
-                    object.removeEventListener("objectChanged", handleObjectChanged);
+            // [MEMFIX 2026-12-03] 原来的整段早退（`!scene || !camera || !renderData` ⇒ return）会**跳过下面
+            //   所有 `gl.delete***`：只要有一轮在"场景还没装好 / 刚被清空"时被释放（切场景、低秩开关跳转前的
+            //   teardown 正是这条路径），已经创建好的纹理/缓冲就全部留在上下文里 ⇒ 反复切换后
+            //   `texImage2D/bufferData` 分配失败（`Array buffer allocation failed`）+ 黑屏。
+            //   现在只把"依赖场景/数据的那几步"做成条件执行，GL 对象删除一律执行。
+            if (this._scene) {
+                this._scene.removeEventListener("objectAdded", handleObjectAdded);
+                this._scene.removeEventListener("objectRemoved", handleObjectRemoved);
+                for (const object of this._scene.objects) {
+                    if (object instanceof Splat) {
+                        object.removeEventListener("objectChanged", handleObjectChanged);
+                    }
                 }
             }
 
             this._worker?.terminate();
-            this.renderData.dispose();
+            if (this.renderData) {
+                this.renderData.dispose();
+                // [MEMFIX 2026-12-03] 断开引用：`RenderData` 持有 `_data`（每点 32 B）以及位置/旋转/缩放
+                //   的世界坐标副本，百万点量级是几十 MB。不置空的话，即使 program 已被释放，这些数组仍然
+                //   挂在 renderer 上 ⇒ 跳转前根本释放不掉（新文档与旧文档峰值叠加）。
+                //   `_initialize()` 会重新 `new RenderData(...)`，`_render()` 对 null 也有守卫。
+                this._renderData = null;
+            }
 
             gl.deleteTexture(this.splatTexture);
             gl.deleteTexture(transformsTexture);
@@ -3519,11 +3528,76 @@ class RenderProgram extends ShaderProgram {
 
             // [SHFMT 2026-09-29] `?shfmt=f16` 额外创建的 3 张 RGBA16F SH 纹理也必须成对删除：
             //   否则"每轮新建上下文"的用法（bench-case 的 iframe）会在 GPU 侧逐轮累积句柄。
-            for (const texture of this._shTextures16) {
+            // [MEMFIX 2026-12-03] 删除后**必须置 null**：`_initialize()` 里是
+            //   `if (!this._shTextures16[channel]) createTexture()`，数组里留着已删除的对象会让
+            //   下一次初始化继续 bind 一个失效纹理（切场景后 f16 臂静默失效）。
+            for (let channel = 0; channel < this._shTextures16.length; channel++) {
+                const texture = this._shTextures16[channel];
                 if (texture) {
                     gl.deleteTexture(texture);
+                    this._shTextures16[channel] = null;
                 }
             }
+
+            // ---- [MEMFIX 2026-12-03] 低秩臂（`lr=1`）/ prep 臂（`prep=1`）的资源必须成对删除 ----
+            //   这两组资源在本次修改前**从未**被删除：`_lrRankTex`（每点 1 texel RGBA32UI）、`_lrBasisUbo`、
+            //   预处理 pass 的两个 program + 两张 MRT 纹理 + 三个 FBO + 槽位纹理，全部由 `_initialize()` 创建。
+            //   只要页面走"释放 → 重建"（切场景、开关跳转前的 teardown、bench-case 的 iframe 重建），
+            //   它们就在 GPU 侧逐轮累积 —— 这正是"低秩开关来回切几次就分配失败"的直接来源。
+            if (this._lrRankTex) {
+                gl.deleteTexture(this._lrRankTex);
+                this._lrRankTex = null;
+            }
+            if (this._lrBasisUbo) {
+                gl.deleteBuffer(this._lrBasisUbo);
+                this._lrBasisUbo = null;
+            }
+            this._lrRankW = 0;
+            this._lrRankH = 0;
+
+            if (this._prepProgram) {
+                gl.deleteProgram(this._prepProgram);
+                this._prepProgram = null;
+            }
+            if (this._prepProgramB) {
+                gl.deleteProgram(this._prepProgramB);
+                this._prepProgramB = null;
+            }
+            for (const shader of this._prepShaders) {
+                gl.deleteShader(shader);
+            }
+            this._prepShaders = [];
+            for (const shader of this._prepShadersB) {
+                gl.deleteShader(shader);
+            }
+            this._prepShadersB = [];
+            if (this._prepT0) {
+                gl.deleteTexture(this._prepT0);
+                this._prepT0 = null;
+            }
+            if (this._prepT1) {
+                gl.deleteTexture(this._prepT1);
+                this._prepT1 = null;
+            }
+            if (this._prepFbo) {
+                gl.deleteFramebuffer(this._prepFbo);
+                this._prepFbo = null;
+            }
+            if (this._prepFboT0) {
+                gl.deleteFramebuffer(this._prepFboT0);
+                this._prepFboT0 = null;
+            }
+            if (this._prepFboT1) {
+                gl.deleteFramebuffer(this._prepFboT1);
+                this._prepFboT1 = null;
+            }
+            if (this._sortedIdxTex) {
+                gl.deleteTexture(this._sortedIdxTex);
+                this._sortedIdxTex = null;
+            }
+            this._prepReady = false;
+            this._prepW = 0;
+            this._prepH = 0;
 
             for (const buffer of indexBuffers) {
                 gl.deleteBuffer(buffer);

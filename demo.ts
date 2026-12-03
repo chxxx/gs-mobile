@@ -686,6 +686,8 @@ async function loadFromUrl(url: string) {
     firstFrameStart = performance.now();
     firstFrameLogged = false;
 
+    // [MEMFIX 2026-12-03] 本轮是否因"内存/显存分配失败"而失败（决定 finally 里要不要起 RAF）
+    let oomFailure = false;
     try {
         await SPLAT.PLYLoader.LoadAsync(url, scene, (progress) => {
             progressIndicator.value = progress * 100;
@@ -698,13 +700,25 @@ async function loadFromUrl(url: string) {
     } catch (err) {
         console.error("Failed to load scene:", err);
         // [2026-10-13] 不再用阻塞式 `alert`：它会把页面留在"停帧 + 黑屏"状态且手机端难取证。
-        flashLoadError(`加载失败：${url}\n${err instanceof Error ? err.message : String(err)}`);
+        const detail = err instanceof Error ? err.message : String(err);
+        oomFailure = isAllocationFailure(err);
+        // [MEMFIX 2026-12-03] 分配失败时把横幅做成"可点重载"，并写清触发路径（反复切低秩开关）。
+        flashLoadError(
+            oomFailure
+                ? `加载失败：显存/内存不足\n${url}\n${detail}\n\n` +
+                      "（来回切换低秩开关最容易撞上：每次切换都是整页重载，旧文档的解码数组与纹理若未释放，" +
+                      "峰值内存会翻倍。已改为跳转前显式释放；仍失败请点横幅重载或换更小的场景。）"
+                : `加载失败：${url}\n${detail}`,
+            oomFailure,
+        );
     } finally {
         // [2026-10-13] **成败都必须恢复渲染**：循环若停在"加载中"，页面就永久黑屏（切场景失败时最容易踩到）。
         hideProgress();
         dropZone.style.display = "none";
         logLowRankSelfCheck();
-        startLoop();
+        // [MEMFIX 2026-12-03] 唯一的例外是"内存/显存已分配失败"：此时场景为空，起 RAF 只会继续申请/持有
+        //   资源，画面依旧是黑的；停在"错误横幅（可点重载）"上更有用。
+        if (!oomFailure) startLoop();
         logLoadDiag(url);
     }
 }
@@ -724,9 +738,20 @@ async function loadFile(file: File) {
         updateModelInfo();
     } catch (err) {
         console.error("Failed to load file:", err);
-        flashLoadError(`加载失败：${file.name}\n${err instanceof Error ? err.message : String(err)}`);
+        const detail = err instanceof Error ? err.message : String(err);
+        // [MEMFIX 2026-12-03] 与 loadFromUrl 同一条判定：分配失败 ⇒ 横幅可点重载 + 不再空跑 RAF。
+        const oomFailure = isAllocationFailure(err);
+        flashLoadError(
+            oomFailure
+                ? `加载失败：显存/内存不足\n${file.name}\n${detail}\n\n` +
+                      "（仍失败请点横幅重载，或换更小的文件 / 更少的点数。）"
+                : `加载失败：${file.name}\n${detail}`,
+            oomFailure,
+        );
         hideProgress();
-        startLoop(); // [2026-10-13] 失败也别把渲染循环停死（否则表现为永久黑屏）
+        // [2026-10-13] 失败也别把渲染循环停死（否则表现为永久黑屏）
+        // [MEMFIX 2026-12-03] "分配失败"例外：场景为空，起 RAF 只会继续持有资源。
+        if (!oomFailure) startLoop();
         return;
     }
 
@@ -836,7 +861,9 @@ sceneSelect.addEventListener("change", (e) => {
             const u = new URL(location.href);
             u.searchParams.set("scene", url);
             console.info(`[scene] 整页重载切换 ⇒ ${u.toString()}`);
-            location.href = u.toString();
+            // [MEMFIX 2026-12-03] 与低秩开关同一条路径：跳转前先释放旧场景的显存/内存，
+            //   否则新旧两个文档同时持有完整场景（2× 峰值）⇒ 切几次后分配失败、黑屏。
+            navigateWithTeardown(u.toString(), false);
             return;
         }
         void loadFromUrl(url);
@@ -896,6 +923,64 @@ function stopLoop(): void {
 }
 
 /**
+ * [MEMFIX 2026-12-03] 低秩开关 / 切场景**跳转前**的资源释放。
+ *
+ * 症状：低秩开关来回切十几次后报 `Array buffer allocation failed`，画面黑屏。
+ *
+ * 机制：开关点击走的是**整页导航**（`location.href = …`）。整页导航时**旧文档不会立刻消失**——
+ *   它持有的东西包括：解码后的 PLY/QPLY 缓冲、`SplatData` 的位置/旋转/缩放数组、
+ *   `SphericalHarmonicsData.rgb`（3 × 32 B/点）或低秩 `packed`（32 B/点）、`RenderData._data`（32 B/点），
+ *   以及 GPU 侧的 3 张 SH 纹理 / rank 纹理 / 颜色缓存纹理。百万点量级合计 **300–500 MB**。
+ *   于是每切一次都是 **2× 峰值**（旧文档 + 新文档同时活着）；来回几次后，下一次
+ *   `new Uint32Array(...)`（V8：`RangeError: Array buffer allocation failed`）或
+ *   `texImage2D/bufferData`（ANGLE：`Array buffer allocation failed`）就分配不出来 ⇒ 加载失败 ⇒ 黑屏。
+ *
+ * 这里在跳转前把能立刻归还的都归还：
+ *   ① 停 RAF（不再有 draw 引用这些纹理）；
+ *   ② `renderer.dispose()` 删 GL 纹理/缓冲/program（含 SH / rank / 颜色缓存 / 索引）；
+ *   ③ `scene.reset()` 丢掉 Splat ⇒ 解码数组可被回收；
+ *   ④ `WEBGL_lose_context.loseContext()` 让驱动**立刻**回收上下文占用的显存，不等 GC。
+ */
+function releaseGpuResources(): void {
+    stopLoop();
+    try {
+        renderer.dispose();
+    } catch (err) {
+        console.warn("[mem] renderer.dispose() 抛错（继续跳转）", err);
+    }
+    try {
+        scene.reset();
+    } catch (err) {
+        console.warn("[mem] scene.reset() 抛错（继续跳转）", err);
+    }
+    try {
+        const lose = renderer.gl.getExtension("WEBGL_lose_context");
+        lose?.loseContext();
+    } catch (err) {
+        console.warn("[mem] WEBGL_lose_context 不可用（跳过显式释放）", err);
+    }
+}
+
+/** 已在跳转中：连点/重复触发直接忽略（每次多余导航都会再叠一份峰值内存）。 */
+let leavingPage = false;
+
+/**
+ * 释放资源后再跳转。
+ * `replace = true` ⇒ `location.replace()`：**不新增历史条目**，旧文档不会因为"可后退"而留在
+ * BFCache 里（BFCache 会把整个 JS 堆连同大数组一起留住，是"切几次之后更容易崩"的另一半原因）。
+ */
+function navigateWithTeardown(url: string, replace = false): void {
+    if (leavingPage) return;
+    leavingPage = true;
+    releaseGpuResources();
+    if (replace) {
+        location.replace(url);
+    } else {
+        location.href = url;
+    }
+}
+
+/**
  * [HUD 2026-12-03] 面板上的**低秩开关按钮**（页面可见的 UI 开关，不是 URL 参数）。
  *
  * 为什么点一下要重载页面：`LR_ENABLED`（`RenderProgram.ts:165`）和 `LOW_RANK_RENDER_ENABLED`
@@ -928,10 +1013,16 @@ function setupLrToggle(): void {
     hudLrHint.textContent = lrOn ? "点一下切到全 SH（lr=0，136 B/点）" : "点一下切回低秩（lr=1，72 B/点）";
     hudLrToggle.title = `当前 ${lrOn ? "lr=1（低秩 rank 纹理）" : "lr=0（全 SH）"}；点击后重载页面生效`;
     hudLrToggle.addEventListener("click", () => {
-        const next = new URLSearchParams(location.search);
-        next.set("lr", lrOn ? "0" : "1");
-        console.info(`[lr] 切换 ${lrOn ? "1 → 0" : "0 → 1"}（低秩 ⇄ 全 SH），重载页面…`);
-        location.href = `${location.pathname}?${next.toString()}`;
+        if (leavingPage) return;
+        const next = new URL(location.href);
+        next.searchParams.set("lr", lrOn ? "0" : "1");
+        // [MEMFIX 2026-12-03] 先禁用按钮：连点会连发多次整页导航，每次都叠一份峰值内存。
+        hudLrToggle.disabled = true;
+        hudLrHint.textContent = `切换中…（${lrOn ? "lr=1 → lr=0" : "lr=0 → lr=1"}，先释放显存/内存再重载）`;
+        console.info(`[lr] 切换 ${lrOn ? "1 → 0" : "0 → 1"}（低秩 ⇄ 全 SH），释放资源后重载页面…`);
+        // [MEMFIX 2026-12-03] 不再直接 `location.href = …`：必须先 teardown，否则旧文档的
+        //   解码数组 + GL 纹理与新文档同时存活（2× 峰值）⇒ 反复切换后 `Array buffer allocation failed`。
+        navigateWithTeardown(next.toString(), true);
     });
 }
 
@@ -968,7 +1059,7 @@ function logLowRankSelfCheck(): void {
 }
 
 /** [2026-10-13] 非阻塞错误横幅。替代 `alert`：阻塞弹窗会把页面留在"停帧 + 黑屏"状态，手机端还会吞掉控制台信息。 */
-function flashLoadError(msg: string): void {
+function flashLoadError(msg: string, retry = false): void {
     let el = document.getElementById("load-error-banner");
     if (!el) {
         el = document.createElement("div");
@@ -978,7 +1069,51 @@ function flashLoadError(msg: string): void {
             "background:rgba(127,29,29,.92);color:#fff;font:13px/1.5 ui-monospace,monospace;z-index:20;white-space:pre-wrap";
         document.body.appendChild(el);
     }
-    el.textContent = msg;
+    // [MEMFIX 2026-12-03] `retry = true` ⇒ 横幅可点：直接整页重载（显存/内存不足后没有别的恢复手段）。
+    if (retry) {
+        el.textContent = `${msg}\n\n[ 点击本横幅重新加载页面 ]`;
+        el.style.cursor = "pointer";
+        el.onclick = () => location.reload();
+    } else {
+        el.textContent = msg;
+        el.style.cursor = "default";
+        el.onclick = null;
+    }
+}
+
+/**
+ * [MEMFIX 2026-12-03] 错误文本是否属于"内存/显存分配失败"这一类。
+ * V8 抛 `RangeError: Array buffer allocation failed`，ANGLE/GL 侧报 `Array buffer allocation failed`
+ * 或 `GL_OUT_OF_MEMORY`，三者都落在这一条判定里。
+ */
+function isAllocationFailure(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    return /allocation failed|out of memory|Array buffer|GL_OUT_OF_MEMORY/i.test(msg);
+}
+
+/** 渲染期异常只报一次（否则每帧刷屏，手机端控制台直接刷爆）。 */
+let renderFailureReported = false;
+
+/**
+ * [MEMFIX 2026-12-03] 渲染循环里抛错时的收口：停帧 + 页面可见提示 + 只报一次。
+ * 之前的写法没有 try/catch ⇒ 异常每帧抛出，画面黑屏而页面上没有任何说明（只有 console 里能看到）。
+ */
+function reportRenderFailure(err: unknown): void {
+    if (renderFailureReported) return;
+    renderFailureReported = true;
+    console.error("[render] 渲染循环抛错（已停帧，避免每帧刷屏）", err);
+    stopLoop();
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isAllocationFailure(err)) {
+        flashLoadError(
+            `渲染中断：显存/内存分配失败\n${msg}\n\n` +
+                "（来回切换低秩开关最容易触发：每次切换都是整页重载，旧文档的大数组与纹理若未释放，" +
+                "峰值内存会翻倍。已修复为跳转前显式释放；仍失败请刷新页面或换更小的场景。）",
+            true,
+        );
+    } else {
+        flashLoadError(`渲染中断：${msg}`, true);
+    }
 }
 
 /**
@@ -999,9 +1134,13 @@ function logLoadDiag(label: string): void {
     const lowRank = (splat?.data as unknown as { sphericalHarmonics?: { lowRank?: unknown } } | undefined)
         ?.sphericalHarmonics?.lowRank;
     const frames0 = renderedFrameTotal;
+    // [MEMFIX 2026-12-03] 附带堆占用（Chrome 专有 `performance.memory`；其它内核打印 "-"）。
+    //   用途：验证"反复切换低秩开关"是否真的在累积内存 —— 每次加载后看这一行即可。
+    const mem = (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
+    const memText = mem ? `${(mem.usedJSHeapSize / 1e6).toFixed(0)}/${(mem.jsHeapSizeLimit / 1e6).toFixed(0)}MB` : "-";
     console.info(
         `[diag] ${label}: objects=${scene.objects.length}(splat=${splats.length}) vertex=${splat?.data?.vertexCount ?? 0} ` +
-            `lowRank=${lowRank ? "✓" : "✗"} loop=${loopRunning} frames=${frames0}`,
+            `lowRank=${lowRank ? "✓" : "✗"} loop=${loopRunning} frames=${frames0} heap=${memText}`,
     );
     if (scene.objects.length > 1) {
         console.warn("[diag] scene 里对象数 > 1 ⇒ 上一个场景有残留（切场景的 reset 没清干净）");
@@ -1052,7 +1191,13 @@ function main() {
             gpuTimer.begin(renderGpuKey);
         }
         const tRender = performance.now();
-        renderer.render(scene, camera);
+        try {
+            renderer.render(scene, camera);
+        } catch (err) {
+            // [MEMFIX 2026-12-03] 渲染期抛错（典型：显存不足导致的分配失败）不再"每帧刷屏 + 黑屏无提示"：
+            //   报一次、停帧、把原因写到页面上（原来只能在 console 里看到）。
+            reportRenderFailure(err);
+        }
         perf.sample(renderCpuKey, performance.now() - tRender);
         if (perf.enabled) {
             gpuTimer.end();
@@ -1078,6 +1223,21 @@ function main() {
 
     handleResize();
     window.addEventListener("resize", handleResize);
+    // [MEMFIX 2026-12-03] 上下文丢失（显存不足 / 驱动重置 / 反复整页导航累积）不再"静默黑屏"：
+    //   `preventDefault()` 让浏览器保留恢复的可能；同时停帧并把原因写到页面上。
+    canvas.addEventListener("webglcontextlost", (event) => {
+        event.preventDefault();
+        stopLoop();
+        console.error("[gl] webglcontextlost：显存不足或驱动重置（反复切换低秩开关最容易触发）");
+        flashLoadError(
+            "WebGL 上下文丢失（多半是显存/内存不足）。\n已停止渲染，避免继续分配；点击本横幅重新加载页面。",
+            true,
+        );
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+        console.warn("[gl] webglcontextrestored：纹理/缓冲需重建 ⇒ 重新加载场景");
+        flashLoadError("WebGL 上下文已恢复，但纹理/缓冲需重建 ⇒ 点击本横幅重新加载", true);
+    });
     // [HUD 2026-12-03] 面板上的低秩开关按钮：尽早绑定，加载中/加载失败时也能点（切换 = 改 URL + 重载）
     setupLrToggle();
     void populateSceneSelector();
